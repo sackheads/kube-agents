@@ -263,7 +263,7 @@ operator.profileDispatcher.
 {{- end -}}
 {{- $rounds := (.Values.operator.delegation | default dict).roundsMax -}}
 {{- if and (not (kindIs "invalid" $rounds)) (ne (int $rounds) 1) -}}
-{{- fail (printf "operator.delegation.roundsMax is %v: delegation rounds above 1 are not supported yet; set it to 1" $rounds) -}}
+{{- fail (printf "operator.delegation.roundsMax is %v: only 1 is taken here; set it to 1, and opt in to 2 or 3 rounds with an operator.extraEnv entry A2A_DELEGATION_ROUNDS_MAX" $rounds) -}}
 {{- end -}}
 {{- with (.Values.operator.slackTestUsers | default list) }}
 {{- if not (hasKey $named "A2A_SLACK_TEST_USERS") }}

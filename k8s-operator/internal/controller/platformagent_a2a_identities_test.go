@@ -532,10 +532,10 @@ func TestTheCardStopIsOptInThroughTheOperator(t *testing.T) {
 }
 
 // The delegation rounds a profile task may use (#6789) render onto the
-// gateway explicitly at 1, the only value supported, whatever the operator
-// carries; any other value on the operator is refused by name, saying rounds
-// above 1 are not supported yet when it is one.
-func TestTheDelegationRoundsRenderAtOneAndAnythingElseIsRefused(t *testing.T) {
+// gateway at the operator's own setting when it is 1 to 3, the supported
+// max, and at 1 when unset. Over 3 renders 3 and a malformed value renders
+// 1, each refused by name at startup.
+func TestTheDelegationRoundsRenderAsSetUpToThree(t *testing.T) {
 	agent := a2aTestAgent()
 	rounds := func() (corev1.EnvVar, bool) {
 		t.Helper()
@@ -546,25 +546,27 @@ func TestTheDelegationRoundsRenderAtOneAndAnythingElseIsRefused(t *testing.T) {
 		}
 		return corev1.EnvVar{}, false
 	}
-	for _, set := range []string{"", "1", " 1 "} {
-		t.Setenv("A2A_DELEGATION_ROUNDS_MAX", set)
-		if e, ok := rounds(); !ok || e.Value != "1" {
-			t.Errorf("operator %q: gateway renders %+v (%v), want A2A_DELEGATION_ROUNDS_MAX=1", set, e, ok)
-		}
-		if err := ValidateA2ADelegationRoundsMax(); err != nil {
-			t.Errorf("operator %q refused: %v", set, err)
-		}
-	}
 	for _, tc := range []struct{ set, want string }{
-		{"2", "rounds above 1 are not supported yet"},
-		{"16", "rounds above 1 are not supported yet"},
-		{"0", "need an integer"},
-		{"-1", "need an integer"},
-		{"junk", "need an integer"},
+		{"", "1"}, {"1", "1"}, {" 1 ", "1"}, {"2", "2"}, {"3", "3"}, {" 3 ", "3"},
 	} {
 		t.Setenv("A2A_DELEGATION_ROUNDS_MAX", tc.set)
-		if e, ok := rounds(); !ok || e.Value != "1" {
-			t.Errorf("operator %q: gateway renders %+v (%v), want 1", tc.set, e, ok)
+		if e, ok := rounds(); !ok || e.Value != tc.want {
+			t.Errorf("operator %q: gateway renders %+v (%v), want A2A_DELEGATION_ROUNDS_MAX=%s", tc.set, e, ok, tc.want)
+		}
+		if err := ValidateA2ADelegationRoundsMax(); err != nil {
+			t.Errorf("operator %q refused: %v", tc.set, err)
+		}
+	}
+	for _, tc := range []struct{ set, render, want string }{
+		{"4", "3", "rounds above 3 are not supported"},
+		{"16", "3", "rounds above 3 are not supported"},
+		{"0", "1", "need an integer"},
+		{"-1", "1", "need an integer"},
+		{"junk", "1", "need an integer"},
+	} {
+		t.Setenv("A2A_DELEGATION_ROUNDS_MAX", tc.set)
+		if e, ok := rounds(); !ok || e.Value != tc.render {
+			t.Errorf("operator %q: gateway renders %+v (%v), want %s", tc.set, e, ok, tc.render)
 		}
 		err := ValidateA2ADelegationRoundsMax()
 		if err == nil || !strings.Contains(err.Error(), "A2A_DELEGATION_ROUNDS_MAX") || !strings.Contains(err.Error(), tc.want) {

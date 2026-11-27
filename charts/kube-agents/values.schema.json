@@ -137,7 +137,7 @@
           "additionalProperties": false,
           "properties": {
             "roundsMax": {
-              "description": "Delegate requests one AgentProfile task may make. Only 1 is supported until a profile task's later rounds ship.",
+              "description": "Delegate requests one AgentProfile task may make. Only 1 is taken here; opt in to 2 or 3 with an operator.extraEnv entry A2A_DELEGATION_ROUNDS_MAX.",
               "type": "integer",
               "minimum": 1,
               "maximum": 1

@@ -538,15 +538,16 @@ const (
 	// a2aDelegationRoundsMaxEnvVar is a controller-read setting rendered onto
 	// the gateway under the same name: how many delegate requests one
 	// profile task may make (the gateway's delegation.rounds rule, #6789).
-	// The chart sets it from operator.delegation.roundsMax. Rendered
-	// explicitly at 1, the only value supported until a profile task's later
-	// rounds land: the operator refuses any other value, logging why at
-	// startup (ValidateA2ADelegationRoundsMax) and rendering 1, and the
-	// gateway clamps one over 1 the same way.
+	// Set on the operator through operator.extraEnv (the chart's
+	// operator.delegation.roundsMax takes only the default). Rendered
+	// explicitly: 1 when unset, the operator's value when it is 1 to
+	// a2aDelegationRoundsSupportedMax. Anything else is refused at startup
+	// (ValidateA2ADelegationRoundsMax), rendering the max for a value over it
+	// and 1 for a malformed one, as the gateway clamps.
 	a2aDelegationRoundsMaxEnvVar = "A2A_DELEGATION_ROUNDS_MAX"
-	// a2aDelegationRoundsSupported is the one value a2aDelegationRoundsMax
-	// renders until rounds past the first are supported.
-	a2aDelegationRoundsSupported = 1
+	// a2aDelegationRoundsSupportedMax is the most rounds rendered onto the
+	// gateway, its own delegationRoundsSupportedMax.
+	a2aDelegationRoundsSupportedMax = 3
 	// a2aCardStopTimeout is the gateway's default wait for a card-stop
 	// control, rendered explicitly: above the bridge's worst case for one
 	// (about 60 s: its 5 s capability check, 20 s turn wait and 35 s POST;
@@ -1604,18 +1605,22 @@ func a2aCardStop() string {
 }
 
 // a2aDelegationRoundsMax renders the gateway's A2A_DELEGATION_ROUNDS_MAX: the
-// operator's own setting when it is the supported value, and that value
-// otherwise. Unset, malformed and over the supported value all render 1;
+// operator's own setting when it is 1 to a2aDelegationRoundsSupportedMax,
+// the max for one over it, and 1 when unset or malformed.
 // ValidateA2ADelegationRoundsMax says why at startup.
 func a2aDelegationRoundsMax() string {
-	return strconv.Itoa(a2aDelegationRoundsSupported)
+	n, err := strconv.Atoi(strings.TrimSpace(os.Getenv(a2aDelegationRoundsMaxEnvVar)))
+	if err != nil || n < 1 {
+		return "1"
+	}
+	return strconv.Itoa(min(n, a2aDelegationRoundsSupportedMax))
 }
 
 // ValidateA2ADelegationRoundsMax refuses an A2A_DELEGATION_ROUNDS_MAX on the
-// operator other than unset or 1, naming the variable and the reason. The
-// operator logs it at startup and renders 1 (a2aDelegationRoundsMax), rather
-// than stopping every install's reconcile over a setting the gateway would
-// clamp anyway.
+// operator other than unset or 1 to a2aDelegationRoundsSupportedMax, naming
+// the variable and the reason. The operator logs it at startup and renders
+// what a2aDelegationRoundsMax says, rather than stopping every install's
+// reconcile over a setting the gateway would clamp anyway.
 func ValidateA2ADelegationRoundsMax() error {
 	v := strings.TrimSpace(os.Getenv(a2aDelegationRoundsMaxEnvVar))
 	if v == "" {
@@ -1623,12 +1628,12 @@ func ValidateA2ADelegationRoundsMax() error {
 	}
 	n, err := strconv.Atoi(v)
 	if err != nil || n < 1 {
-		return fmt.Errorf("%s %q refused: need an integer, and only %d is supported; rendering %d onto the gateway",
-			a2aDelegationRoundsMaxEnvVar, v, a2aDelegationRoundsSupported, a2aDelegationRoundsSupported)
+		return fmt.Errorf("%s %q refused: need an integer from 1 to %d; rendering 1 onto the gateway",
+			a2aDelegationRoundsMaxEnvVar, v, a2aDelegationRoundsSupportedMax)
 	}
-	if n > a2aDelegationRoundsSupported {
-		return fmt.Errorf("%s %q refused: rounds above %d are not supported yet; rendering %d onto the gateway",
-			a2aDelegationRoundsMaxEnvVar, v, a2aDelegationRoundsSupported, a2aDelegationRoundsSupported)
+	if n > a2aDelegationRoundsSupportedMax {
+		return fmt.Errorf("%s %q refused: rounds above %d are not supported; rendering %d onto the gateway",
+			a2aDelegationRoundsMaxEnvVar, v, a2aDelegationRoundsSupportedMax, a2aDelegationRoundsSupportedMax)
 	}
 	return nil
 }

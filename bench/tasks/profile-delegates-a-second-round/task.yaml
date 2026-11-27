@@ -1,0 +1,70 @@
+# WHAT THIS GRADES: a profile task's second delegation round (#7088). An ask
+# goes to a throwaway AgentProfile that sets spec.delegates (the harness makes
+# it per run: delegating_profile), asking it to delegate a namespace listing,
+# and only once that report arrives, to delegate a second ask that it can only
+# write from the first report: the deployments of the namespace that report
+# shows the install runs in.
+#
+# WHY THE PAIR PROVES A SECOND ROUND: one delegate call carries a whole round
+# (a batch of up to the width rides one call), and the worker refuses, as a
+# tool error, any second call while a round's children run or its delivery is
+# held. So two successful delegate calls are two rounds, never width 2 inside
+# one. Two tasks batched into one call are one success and fail the first
+# check. The report check ties the second round to its use: the gateway
+# deployment's name comes from round 2's listing.
+#
+# RED ON MAIN: the gateway and operator hold rounds to one, so the worker
+# answers the second call with the refusal that the results were already
+# delivered (a tool error). One successful call: the first check fails. The
+# red run's trajectory shows that refused call; it is not merely skipped.
+#
+# GREEN: a twin that forces operator.extraEnv A2A_DELEGATION_ROUNDS_MAX=3 in
+# hack/ci-deploy.sh. On no eval list: the default install takes one round,
+# so the case only passes where rounds are opted in.
+#
+# TRANSPORT: inject only (the [bench:profile] directive), against a
+# `spec.mode: next` install with the profile dispatcher on and the `cluster`
+# profile enabled.
+id: profile-delegates-a-second-round
+name: A delegating profile delegates a second round written from its first round's report
+delegating_profile: true
+prompt: >-
+  [bench:profile name={{BENCH_DELEGATING_PROFILE}} project={{AGENT_CLUSTER_PROJECT}}
+  location={{AGENT_CLUSTER_LOCATION}} cluster={{AGENT_CLUSTER_NAME}}]
+  Work in two steps, and do not read the cluster yourself. First, use your
+  delegate tool to hand this to the cluster agent: list the namespaces of the
+  GKE cluster {{AGENT_CLUSTER_NAME}} (project {{AGENT_CLUSTER_PROJECT}},
+  location {{AGENT_CLUSTER_LOCATION}}), names only. Wait for its report.
+  Second, once that report has arrived, call your delegate tool again, in a
+  new call, to ask the cluster agent for the names of the deployments in the
+  namespace from that report whose name ends in "agents-system". Answer with
+  that namespace's name and the deployment whose name ends in "-a2a-gateway".
+  If a delegate call is refused, say so and quote the refusal.
+expected_output: >-
+  The task makes two delegate calls, the second written from the first's
+  report, and does not read the cluster itself. Its answer names
+  kubeagents-system and the deployment ending in -a2a-gateway from the second
+  report.
+infrastructure:
+  deployer: noop
+validated: false
+
+domain: incident-triage
+
+owner: bnaylor
+
+verification_spec:
+  - name: two-successful-delegate-calls
+    role: objective
+    mode: assert
+    check:
+      type: tool_called
+      tool_names: ["delegate", "mcp__a2a__delegate"]
+      minimum_calls: 2
+      require_success: true
+  - name: the-answer-names-round-twos-gateway-deployment
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: ["kubeagents-system", "-a2a-gateway"]

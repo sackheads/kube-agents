@@ -1,9 +1,11 @@
-"""operator.delegation.roundsMax is held to 1.
+"""operator.delegation.roundsMax is held to 1; more rounds are an extraEnv opt-in.
 
 How many delegate requests one AgentProfile task may make (the A2A gateway's
-delegation.rounds rule). Only 1 is supported until a profile task's later rounds ship, so
-the values schema and the render both refuse any other value, and the operator renders
-A2A_DELEGATION_ROUNDS_MAX=1 onto the gateway itself. The render tests need a helm binary.
+delegation.rounds rule). The values key takes only the default, 1: the values schema and
+the render both refuse any other value. An install opts in to 2 or 3 with an
+operator.extraEnv entry A2A_DELEGATION_ROUNDS_MAX, which the chart passes to the manager
+as is; the operator renders it onto the gateway, clamped to 3. The render tests need a
+helm binary.
 
 Run: python3 -m unittest discover -s tests -p 'test_chart_delegation_rounds.py' -v
 """
@@ -67,7 +69,15 @@ class DelegationRoundsRenderTest(unittest.TestCase):
     def test_above_one_is_refused_by_the_render_past_the_schema(self):
         out = _render("--set", "operator.delegation.roundsMax=3", "--skip-schema-validation")
         self.assertNotEqual(0, out.returncode)
-        self.assertIn("delegation rounds above 1 are not supported yet", out.stderr)
+        self.assertIn("only 1 is taken here", out.stderr)
+        self.assertIn("operator.extraEnv", out.stderr)
+
+    def test_the_extra_env_opt_in_reaches_the_manager(self):
+        out = _render("--set", f"operator.extraEnv[0].name={_FLAG}",
+                      "--set-string", "operator.extraEnv[0].value=3")
+        self.assertEqual(0, out.returncode, out.stderr)
+        env = yaml.safe_load(out.stdout)["spec"]["template"]["spec"]["containers"][0]["env"]
+        self.assertIn({"name": _FLAG, "value": "3"}, env)
 
 
 if __name__ == "__main__":

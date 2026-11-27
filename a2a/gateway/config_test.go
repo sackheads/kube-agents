@@ -1174,8 +1174,8 @@ func TestDelegationWidthMaxFromEnv(t *testing.T) {
 // TestDelegationRoundsMaxFromEnvAndTheClamp: FromEnv reads
 // A2A_DELEGATION_ROUNDS_MAX as set, unset reading as 0, and refuses a
 // non-integer naming the variable. New then keeps 1 to
-// lib.DelegateRoundsCeiling, and, until rounds past the first are supported,
-// clamps any value over 1 to 1 with a warning naming the variable.
+// lib.DelegateRoundsCeiling, and clamps any value over the supported max of
+// 3 to 3 with a warning naming the variable.
 func TestDelegationRoundsMaxFromEnvAndTheClamp(t *testing.T) {
 	setBaseEnv(t)
 	cfg, err := FromEnv()
@@ -1197,20 +1197,22 @@ func TestDelegationRoundsMaxFromEnvAndTheClamp(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		set  int
-		warn string
+		set, want int
+		warn      string
 	}{
-		{0, ""},
-		{1, ""},
-		{3, "A2A_DELEGATION_ROUNDS_MAX: rounds above 1 are not supported yet"},
-		{lib.DelegateRoundsCeiling, "rounds above 1 are not supported yet"},
-		{lib.DelegateRoundsCeiling + 5, "rounds above 1 are not supported yet"},
-		{-2, "A2A_DELEGATION_ROUNDS_MAX: out of range"},
+		{0, 1, ""},
+		{1, 1, ""},
+		{2, 2, ""},
+		{3, 3, ""},
+		{4, 3, "A2A_DELEGATION_ROUNDS_MAX: rounds above 3 are not supported; using 3"},
+		{lib.DelegateRoundsCeiling, 3, "rounds above 3 are not supported"},
+		{lib.DelegateRoundsCeiling + 5, 3, "rounds above 3 are not supported"},
+		{-2, 1, "A2A_DELEGATION_ROUNDS_MAX: out of range"},
 	} {
 		logs := &lockedBuffer{}
 		got := clampDelegationRounds(tc.set, slog.New(slog.NewTextHandler(logs, nil)))
-		if got != 1 {
-			t.Errorf("rounds %d kept as %d, want 1", tc.set, got)
+		if got != tc.want {
+			t.Errorf("rounds %d kept as %d, want %d", tc.set, got, tc.want)
 		}
 		if tc.warn == "" {
 			if logs.String() != "" {

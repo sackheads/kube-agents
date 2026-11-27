@@ -837,10 +837,10 @@ its per-entry ends instead, and a stopped or ended parent gets nothing. `round` 
 delegation round the refused request would have been, absent for round one. A parent ends its wait only on a
 refusal for the round it waits on; one for a lower round is stale, and one for a higher round ends nothing.
 Every request the gateway handles for a task uses a round, minted or refused, so a request made once the task
-has used its rounds (`roundsMax`, one by default) is refused with the next round, which is `2` today: the
+has used its rounds (`roundsMax`, one by default) is refused with the next round, `2` at the default: the
 earlier request's children, if it minted any, are still the task's to wait for, and a waiting parent keeps
 waiting on them. The gateway mints nothing for that request, records nothing, and posts nothing to the room.
-With rounds left (`roundsMax` above one, which this gateway doesn't take yet), a task's next request waits
+With rounds left (`roundsMax` above one, an opt-in up to three), a task's next request waits
 for its current round to settle: every child ended and no child still running (a batch child that asked is
 cancelled, and counts until that lands), every end sent to the task, and for a single child, the task
 holding the conversation again. A request before that is ignored as busy. The next round's children carry its
@@ -902,7 +902,7 @@ unchanged, and a worker that predates the part ignores it.
 - `roundsMax` is how many `delegate` requests a profile task may make, the gateway's
   `A2A_DELEGATION_ROUNDS_MAX`. Only a profile task's list carries it, and only when it is over one;
   absent means one. It is at most 16 (`lib.DelegateRoundsCeiling`). The gateway holds the setting to
-  one until a later change lifts it (the worker already takes later rounds), so no list carries it yet.
+  three, so no list carries more; the default of one carries none.
 - A reader that finds a part breaking these bounds ignores it (`lib.DelegateTargetsOf`), as though
   the turn carried none.
 

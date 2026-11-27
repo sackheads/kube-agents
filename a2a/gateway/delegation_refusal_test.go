@@ -337,12 +337,12 @@ func roundsRefusal(used int, children bool) string {
 	return text
 }
 
-// TestASecondRoundIsRefusedUnderTheRoundsRuleEvenWhenSetHigher: a gateway set
-// to more rounds than are supported (A2A_DELEGATION_ROUNDS_MAX=3) runs at one,
-// with a warning naming the variable, and a profile parent's second request
-// is refused under delegation.rounds, its refusal tagged round 2, with
-// nothing minted. The part the parent was sent advertises no rounds.
-func TestASecondRoundIsRefusedUnderTheRoundsRuleEvenWhenSetHigher(t *testing.T) {
+// TestARoundsSettingOverTheSupportedMaxRunsAtThree: a gateway set to more
+// rounds than are supported (A2A_DELEGATION_ROUNDS_MAX=5) runs at three, the
+// supported max, with a warning naming the variable, and the part a profile
+// parent is sent advertises three rounds. The refusal past them is
+// TestARefusedFirstRoundLeavesTheSecondAndThePastCapAskStoresNothing's.
+func TestARoundsSettingOverTheSupportedMaxRunsAtThree(t *testing.T) {
 	t.Parallel()
 	scope := t.TempDir() + "/scope.json"
 	if err := os.WriteFile(scope, []byte(`{"present":true,"projects":["p1"]}`), 0o600); err != nil {
@@ -351,41 +351,19 @@ func TestASecondRoundIsRefusedUnderTheRoundsRuleEvenWhenSetHigher(t *testing.T) 
 	logs := &lockedBuffer{}
 	r := startRigWithLogger(t, func(c *Config) {
 		c.ScopeFile, c.Namespace = scope, "kubeagents-system"
-		c.DelegationRoundsMax = 3
+		c.DelegationRoundsMax = 5
 	}, slog.New(slog.NewTextHandler(io.MultiWriter(os.Stderr, logs), nil)))
 	r.logs = logs
 	r.g.profiles.put("cluster", &lib.AgentCard{Name: "cluster", Parameters: clusterParams, YieldToPinned: true})
-	if r.g.cfg.DelegationRoundsMax != 1 {
-		t.Fatalf("DelegationRoundsMax = %d, want it clamped to 1", r.g.cfg.DelegationRoundsMax)
+	if r.g.cfg.DelegationRoundsMax != 3 {
+		t.Fatalf("DelegationRoundsMax = %d, want it clamped to 3", r.g.cfg.DelegationRoundsMax)
 	}
-	if !loggedContaining(r, "level=WARN", "A2A_DELEGATION_ROUNDS_MAX", "rounds above 1 are not supported yet", "set=3")() {
+	if !loggedContaining(r, "level=WARN", "A2A_DELEGATION_ROUNDS_MAX", "rounds above 3 are not supported", "set=5")() {
 		t.Fatalf("no clamp warning naming the variable:\n%s", logs.String())
 	}
-	ctx := context.Background()
-	conv := "console:tab-rounds-rule"
-	parent, origin, kids := profileBatchParent(t, r, conv, "a", "b")
-	if targets, ok, err := lib.DelegateTargetsOf(messageParts(t, origin)); err != nil || !ok || targets.RoundsMax != 0 {
-		t.Fatalf("the parent's targets = %+v (%v, %v), want a list with no rounds", targets, ok, err)
-	}
-	again := delegateArtifactWithParameters(t, "cluster", "look again", targetParams("p1", "us-east1", "c"))
-	again.ArtifactID += "-again"
-	if err := parent.PublishArtifact(ctx, again); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, "the rounds refusal line", loggedContaining(r, "delegation refused", "rule="+ruleDelegationRounds, "roundsUsed=1", "roundsMax=1"))
-	var got []lib.DelegationRefusal
-	waitFor(t, "the refusal on the parent's .in", func() bool {
-		got = refusalsOn(t, r, "chat", origin.TaskID)
-		return len(got) > 0
-	})
-	if len(got) != 1 || got[0].Round != 2 || got[0].Text != roundsRefusal(1, true) {
-		t.Fatalf("refusals = %+v, want one round-2 refusal %q", got, roundsRefusal(1, true))
-	}
-	if loggedContaining(r, "delegation refused", "rule="+ruleDelegationBusy)() {
-		t.Fatal("the second round was refused under delegation.busy too")
-	}
-	if n := len(streamEnvelopes(t, r.url, lib.SubmitSubjectPrefix+"cluster.>")); n != len(kids) {
-		t.Fatalf("%d child submissions after the second round, want %d", n, len(kids))
+	_, origin, _ := profileBatchParent(t, r, "console:tab-rounds-clamped", "a", "b")
+	if targets, ok, err := lib.DelegateTargetsOf(messageParts(t, origin)); err != nil || !ok || targets.RoundsMax != 3 {
+		t.Fatalf("the parent's targets = %+v (%v, %v), want a list advertising 3 rounds", targets, ok, err)
 	}
 }
 

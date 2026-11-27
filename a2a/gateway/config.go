@@ -85,10 +85,11 @@ const defaultDelegationWidthMax = 10
 const delegationRoundsEnv = "A2A_DELEGATION_ROUNDS_MAX"
 
 // delegationRoundsSupportedMax is the most rounds New lets DelegationRoundsMax
-// keep: one, until a profile parent's later rounds (a new batch after the
-// first's ends are delivered) land. A higher setting is clamped to it, with a
-// warning, rather than advertised to a worker the gateway would then refuse.
-const delegationRoundsSupportedMax = 1
+// keep: three, the most a profile parent's later rounds (a new batch after
+// the last one's ends are delivered) are tested to. A higher setting is
+// clamped to it, with a warning, rather than advertised to a worker. The
+// default stays one: more is an opt-in.
+const delegationRoundsSupportedMax = 3
 
 // delegationWidthBuiltMax is the widest A2A_DELEGATION_WIDTH_MAX FromEnv
 // accepts: ten, the fleet question's width (#5682). The children queue to
@@ -912,9 +913,8 @@ type Config struct {
 	// advertises it when over one.
 	//
 	// Zero means 1. New clamps it to 1 to lib.DelegateRoundsCeiling, and
-	// then to delegationRoundsSupportedMax (1) with a warning, until rounds
-	// past the first are supported. FromEnv refuses a value that is not an
-	// integer.
+	// then to delegationRoundsSupportedMax (3) with a warning. FromEnv
+	// refuses a value that is not an integer.
 	DelegationRoundsMax int
 
 	// ScopeFile is the rendered spec.scope a profile task's target is
@@ -1654,7 +1654,7 @@ var sessionHarnesses = map[string]bool{string(persona.ClaudeCode): true}
 // clampDelegationRounds is the DelegationRoundsMax New keeps: unset is one, a
 // value outside 1 to lib.DelegateRoundsCeiling is clamped into it, and any
 // value over delegationRoundsSupportedMax is clamped to that, with a warning
-// naming the variable, until rounds past the first are supported.
+// naming the variable.
 func clampDelegationRounds(n int, log *slog.Logger) int {
 	if n == 0 {
 		return 1
@@ -1662,7 +1662,7 @@ func clampDelegationRounds(n int, log *slog.Logger) int {
 	set := n
 	n = max(1, min(n, lib.DelegateRoundsCeiling))
 	if n > delegationRoundsSupportedMax {
-		log.Warn(delegationRoundsEnv+": rounds above 1 are not supported yet; using 1", "set", set, "using", delegationRoundsSupportedMax)
+		log.Warn(fmt.Sprintf("%s: rounds above %d are not supported; using %d", delegationRoundsEnv, delegationRoundsSupportedMax, delegationRoundsSupportedMax), "set", set, "using", delegationRoundsSupportedMax)
 		return delegationRoundsSupportedMax
 	}
 	if n != set {

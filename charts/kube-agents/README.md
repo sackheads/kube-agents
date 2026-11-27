@@ -1019,11 +1019,13 @@ off a real install, and a listed member's posts through any app in the workspace
 ### Delegation rounds (`operator.delegation.roundsMax`)
 
 How many delegate requests one AgentProfile task may make, each minted or refused using one up;
-the A2A gateway refuses one past it under its `delegation.rounds` rule. `1`, the default, is the
-only value supported until a profile task's later rounds ship: the values schema and the render
-refuse any other. The controller manager renders `A2A_DELEGATION_ROUNDS_MAX=1` onto the gateway,
-and an `A2A_DELEGATION_ROUNDS_MAX` it carries from `operator.extraEnv` other than `1` is refused
-in its startup log and rendered as `1`.
+the A2A gateway refuses one past it under its `delegation.rounds` rule. The values key takes only
+`1`, the default: the values schema and the render refuse any other. An install opts in to `2` or
+`3` rounds with an `operator.extraEnv` entry `A2A_DELEGATION_ROUNDS_MAX`. With more than one
+round, a profile task whose children have reported may delegate again, and the delivery says how
+many rounds it has left. The controller manager renders the entry onto the gateway, `1` when
+there is none. A value over `3` is refused in its startup log and rendered as `3`, and a malformed
+one is rendered as `1`; the gateway clamps the same way.
 
 ### Microsoft Teams on the A2A gateway (`A2A_TEAMS_BACKEND`)
 

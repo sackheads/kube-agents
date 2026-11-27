@@ -197,7 +197,7 @@ func TestAProfileParentTheDelegationRefusesOutrightListsNobody(t *testing.T) {
 // TestAProfileParentsListAdvertisesRoundsOverOne: the part carries the
 // delegation rounds only over one, so at the default it is the shape a worker
 // built before rounds reads, with no roundsMax on the wire. Over one is set
-// on the config directly here: New clamps it to 1 until later rounds land.
+// on the config directly here, past New.
 func TestAProfileParentsListAdvertisesRoundsOverOne(t *testing.T) {
 	t.Parallel()
 	r := startDelegateTargetsRig(t)

@@ -937,10 +937,10 @@ end reaches a profile parent as a `childResult` message on the parent's `.in`, a
 for a profile task uses one of its delegation rounds, minted or refused, and a request once the task has used
 them is refused (`delegation.rounds`), with a notice that says how many it used, on its `.in` with `round` set
 to the round it would have been. It mints nothing, records nothing, and ends none of the wait on the earlier
-request's children. The rounds are `A2A_DELEGATION_ROUNDS_MAX`, 1 by default and 1 at most for now: the
-gateway clamps anything above 1 to 1 at startup and logs a warning naming the variable, saying rounds above 1
-are not supported yet. The worker takes later rounds; lifting the clamp is a later change. The operator renders it onto the gateway
-explicitly at 1, and refuses any other value it carries, in its startup log; the chart's
+request's children. The rounds are `A2A_DELEGATION_ROUNDS_MAX`, 1 by default and 3 at most: the
+gateway clamps anything above 3 to 3 at startup and logs a warning naming the variable. The operator renders
+it onto the gateway explicitly, its own setting from `operator.extraEnv` or 1 when there is none, and refuses
+a value over 3 (rendering 3) or a malformed one (rendering 1) in its startup log; the chart's
 `operator.delegation.roundsMax` takes only 1. At the default, the parent's second request is the one refused. The parent holds the conversation again, so a stop or a steer
 reaches it. A session parent is woken as before. A top-level profile task's own end is its
 chain's end, delegated or not. A stop while the child runs cancels the child and every profile

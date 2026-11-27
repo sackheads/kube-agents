@@ -206,11 +206,11 @@ operator:
   # gateway; an A2A_SLACK_TEST_USERS entry in extraEnv wins.
   slackTestUsers: []
   # How many delegate requests one AgentProfile task may make, each minted or
-  # refused using one up (the A2A gateway's delegation.rounds rule). 1, the
-  # only value supported until a profile task's later rounds ship: the schema
-  # and the render refuse anything else. Rendered onto the gateway as
-  # A2A_DELEGATION_ROUNDS_MAX by the controller manager, which renders 1 for
-  # any other value it carries and says so in its log.
+  # refused using one up (the A2A gateway's delegation.rounds rule). Only 1,
+  # the default, is taken here: the schema and the render refuse anything
+  # else. An install opts in to 2 or 3 with an extraEnv entry
+  # A2A_DELEGATION_ROUNDS_MAX, which the controller manager renders onto the
+  # gateway (over 3 renders 3, and a malformed value 1, each in its log).
   delegation:
     roundsMax: 1
   # The A2A gateway's Microsoft Teams backend is off until the operator runs
