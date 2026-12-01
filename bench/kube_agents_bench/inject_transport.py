@@ -53,6 +53,7 @@ import http.client
 import json
 import logging
 import math
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -188,6 +189,19 @@ ENTRY_POST = "post"
 ENTRY_EDIT = "edit"
 ENTRY_TASK = "task"
 ENTRY_TERMINAL = "terminal"
+# The chat message a post was laid out with (kube-agents.chat/v1), recorded by
+# the door just ahead of the text posts it falls back to, with that text whole
+# (``gateway/inject.go``, InjectEntryChat). Not a message: kept apart
+# (`Fold.chats`) and never read into the deliverable.
+ENTRY_CHAT = "chat"
+ENTRY_CHAT_FIELD = "chat"
+_LAYOUT_NOISE = re.compile(r"[\s`]+")
+
+
+def _layout_free(text: str) -> str:
+    """Text with its whitespace and backticks dropped, for matching a piece
+    of a split post against the whole text it came from."""
+    return _LAYOUT_NOISE.sub("", text)
 # A post or edit the door marks `report`: a relayed report (a kanban card's,
 # delivered over the inject notify route), not the turn's reply. It is kept
 # apart (`Fold.reports`) and never read into the deliverable, so a card report
@@ -901,6 +915,10 @@ class Fold:
     posts: list[dict[str, Any]] = field(default_factory=list)
     # Relayed reports (ENTRY_REPORT_FIELD), in arrival order: never the reply.
     reports: list[dict[str, Any]] = field(default_factory=list)
+    # Chat entries (ENTRY_CHAT), in arrival order: each the chat message a
+    # post was laid out with, its text fallback, and whether it fell in this
+    # task's window. Never the reply; ``answer_chat`` picks the answer's.
+    chats: list[dict[str, Any]] = field(default_factory=list)
     edited: set[str] = field(default_factory=set)
     # The lifecycle and conversation entries, in the order they were folded.
     # :attr:`trajectory` is these plus the activity block.
@@ -1171,6 +1189,45 @@ class Fold:
         return "".join(post["text"] for post in self.window_posts if post["messageId"] not in self.edited)
 
     @property
+    def answer_chat(self) -> dict[str, Any] | None:
+        """The chat message the answer was laid out with: ``{}`` for none,
+        ``None`` when the transcript cannot say.
+
+        The door records a chat entry just ahead of the text posts it falls
+        back to (ENTRY_CHAT). The answer's is the last chat entry in this
+        task's window (every chat entry when its marker never appeared, as
+        :attr:`window_posts` reads posts) whose following posts, up to the
+        next chat entry, are its text: each one, with whitespace and
+        backticks dropped, inside the entry's text so dropped. The gateway
+        splits a long text into pieces and closes and reopens a code fence,
+        or repeats a table's header, at a cut, so the pieces joined are not
+        the text, but each piece is part of it. A notice whose text never
+        posted has no posts after it and is passed over.
+
+        ``{}`` when the relay delivered nothing and the stream's result was
+        adopted, since no layout was drawn; ``None`` when the answer's posts
+        were rebuilt by the door after a restart (``recovered``), which keeps
+        no chat entry, so the check says it cannot tell rather than fail. A
+        door older than the chat entry records none, and reads as an answer
+        laid out with none.
+        """
+        if self.stream_result:
+            return {}
+        posts = [p for p in self.window_posts if p["messageId"] not in self.edited]
+        if any(p.get("recovered") for p in posts):
+            return None
+        candidates = [c for c in self.chats if c["inWindow"]] if self.saw_task_marker else self.chats
+        seqs = sorted(c["seq"] for c in self.chats)
+        for chat in reversed(candidates):
+            later = [q for q in seqs if q > chat["seq"]]
+            until = later[0] if later else None
+            following = [p for p in posts if p.get("seq", -1) > chat["seq"] and (until is None or p["seq"] < until)]
+            text = _layout_free(chat["text"])
+            if following and text and all(_layout_free(p["text"]) in text for p in following):
+                return dict(chat["chat"])
+        return {}
+
+    @property
     def window_posts(self) -> list[dict[str, Any]]:
         """The messages this task posted: its window when its marker appeared,
         every post otherwise. A post a later edit rewrote (the status
@@ -1298,9 +1355,16 @@ class Fold:
             })
             self._record(EVENT_ENTRY_POST if kind == ENTRY_POST else EVENT_ENTRY_EDIT,
                          {"messageId": entry_message_id, ENTRY_REPORT_FIELD: True}, text)
+        elif kind == ENTRY_CHAT:
+            chat = entry.get(ENTRY_CHAT_FIELD)
+            if not isinstance(chat, dict):
+                self.malformed += 1
+                return
+            self.chats.append({"text": text, "chat": chat, "inWindow": self.in_window, "seq": entry["seq"]})
         elif kind == ENTRY_POST:
             self.posts.append(
-                {"messageId": entry_message_id, "text": text, "inWindow": self.in_window}
+                {"messageId": entry_message_id, "text": text, "inWindow": self.in_window,
+                 "seq": entry["seq"], "recovered": entry.get("recovered") is True}
             )
             self._record(EVENT_ENTRY_POST, {"messageId": entry_message_id}, text)
         elif kind == ENTRY_EDIT:
