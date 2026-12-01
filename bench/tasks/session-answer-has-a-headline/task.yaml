@@ -12,17 +12,12 @@
 # backend without layout shows still carries the answer. It is the floor: any
 # answer with a first sentence has one. The answer's words are the judge's.
 #
-# EXPECTED FAIL until the worker lays out its answers (the #6538 pull request
-# after this one): on `main` the session posts text alone, so `reply_chat`
-# fails. That pull request removes `expected_fail`.
-#
 # TRANSPORT: inject only, against a `spec.mode: next` install, where the
 # gateway routes `/session ...` to a session pod; the api transport has no
 # chat message to read, so `reply_chat` errors there. Isolation class:
 # read-only. The ask needs no cluster: the session answers it itself.
 id: session-answer-has-a-headline
 name: A session's answer reaches chat with a headline
-expected_fail: true
 fixtures: []
 prompt: >-
   /session what does a PodDisruptionBudget protect against, and what doesn't

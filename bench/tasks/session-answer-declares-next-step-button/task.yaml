@@ -17,10 +17,6 @@
 # next-step button (`reply_chat` `next_step`, read from the inject door's
 # chat entry), and nothing is fixed. The label's words are the agent's.
 #
-# EXPECTED FAIL until the worker lays out its answers (the #6538 pull request
-# after this one): on `main` the session posts text alone. That pull request
-# removes `expected_fail`.
-#
 # TRANSPORT: inject only, against a `spec.mode: next` install, where the
 # gateway routes `/session ...` to a session pod. The prompt names no
 # cluster: fixtures.json is the only thing allowed to address a seeded
@@ -30,7 +26,6 @@
 # seeded-debug on slot a, OOMKilled on every start. Isolation class: read-only.
 id: session-answer-declares-next-step-button
 name: A session's answer with one obvious next step offers it as a button
-expected_fail: true
 fixtures:
   - crashloop-workload
 prompt: >-
