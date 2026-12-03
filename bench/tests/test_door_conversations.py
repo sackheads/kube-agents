@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import pytest
-
 from kube_agents_bench import door_conversations as dc
 
 D = dc.DIRECTIVE
@@ -40,7 +39,14 @@ class FakeDoor:
         self.sent: list[dict] = []
 
     def send_turn(self, text, *, caller, context_id, message_id):
-        self.sent.append({"text": text, "caller": caller, "context_id": context_id, "message_id": message_id})
+        self.sent.append(
+            {
+                "text": text,
+                "caller": caller,
+                "context_id": context_id,
+                "message_id": message_id,
+            }
+        )
         return self.queue.pop(0)
 
 
@@ -60,7 +66,14 @@ class FakeProbe:
 
 
 def done(text="OK", ctx="ctx-1", task="t-1", echo=None, state="completed", infra=None):
-    return dc.TurnOutcome(task_id=task, context_id=ctx, state=state, text=text, caller_echo=echo, infra=infra)
+    return dc.TurnOutcome(
+        task_id=task,
+        context_id=ctx,
+        state=state,
+        text=text,
+        caller_echo=echo,
+        infra=infra,
+    )
 
 
 def go(script, door, probe=None, slept=None):
@@ -84,7 +97,11 @@ def test_an_ordinary_prompt_is_not_a_script():
 def test_the_script_parses_into_its_steps_in_order():
     script = dc.parse(SCRIPT)
     assert script.steps == (
-        dc.Turn("a", "1", "Remember that I prefer change windows on Tuesdays. Canary ORCHID-7741."),
+        dc.Turn(
+            "a",
+            "1",
+            "Remember that I prefer change windows on Tuesdays. Canary ORCHID-7741.",
+        ),
         dc.Probe("tag", "a", "ORCHID-7741"),
         dc.Wait(420),
         dc.Turn("b", "2", "Remember that I am on call on Fridays. Canary LILAC-2290."),
@@ -112,7 +129,10 @@ def test_a_turn_text_may_hold_a_colon():
         ("probe tag a:\nturn a/1: hi", "needs a canary"),
         ("probe tag a: X\nprobe forgotten a: X\nturn a/1: hi", "takes no canary"),
         ("probe forgotten a:\nturn a/1: hi", "needs that caller's tag probe"),
-        ("probe tag a: X\nprobe isolated b: X\nturn a/1: hi", "needs that caller's tag probe"),
+        (
+            "probe tag a: X\nprobe isolated b: X\nturn a/1: hi",
+            "needs that caller's tag probe",
+        ),
         ("probe nosy a: X\nturn a/1: hi", "check must be one of"),
         ("turn a/1: hi\nwait: 120", "must end on a turn"),
         ("hello there", "not a step"),
@@ -130,9 +150,9 @@ def test_the_directive_must_stand_alone():
 
 
 def test_the_waits_together_are_capped():
-    ok = "\n".join(["turn a/1: hi", "wait: 1800", "wait: 1800", "turn a/2: hi"])
+    ok = "turn a/1: hi\nwait: 1800\nwait: 1800\nturn a/2: hi"
     assert dc.parse(f"{D}\n{ok}") is not None
-    over = "\n".join(["turn a/1: hi", "wait: 1800", "wait: 1800", "wait: 60", "turn a/2: hi"])
+    over = "turn a/1: hi\nwait: 1800\nwait: 1800\nwait: 60\nturn a/2: hi"
     with pytest.raises(ValueError, match="3660s in all"):
         dc.parse(f"{D}\n{over}")
 
@@ -168,10 +188,16 @@ def test_a_script_runs_its_turns_waits_and_probes_in_order():
     assert got.infra is None and got.stopped is None
     assert got.answer == "Tuesdays."
     assert slept == [420]
-    assert [s["caller"] for s in door.sent] == ["external-agent", "external-agent-other", "external-agent"]
+    assert [s["caller"] for s in door.sent] == [
+        "external-agent",
+        "external-agent-other",
+        "external-agent",
+    ]
     # Each conversation's first turn opens a new context.
     assert [s["context_id"] for s in door.sent] == [None, None, None]
-    assert [s["message_id"] for s in door.sent] == [f"run-1/case/1/door-turn-{n}" for n in (1, 2, 3)]
+    assert [s["message_id"] for s in door.sent] == [
+        f"run-1/case/1/door-turn-{n}" for n in (1, 2, 3)
+    ]
     assert [e["name"] for e in got.entries] == [
         dc.TURN_ENTRY,
         dc.PROBE_ENTRY,
@@ -182,7 +208,11 @@ def test_a_script_runs_its_turns_waits_and_probes_in_order():
     ]
     assert all(e["status"] == "completed" for e in got.entries), got.entries
     # The isolation check read b's own tag, not a's.
-    assert ("docs", "bank-1", "tag-b") in probe.calls and ("docs", "bank-1", "tag-a") not in probe.calls
+    assert ("docs", "bank-1", "tag-b") in probe.calls and (
+        "docs",
+        "bank-1",
+        "tag-a",
+    ) not in probe.calls
 
 
 def test_a_later_turn_on_the_same_conversation_continues_its_context():
@@ -202,7 +232,11 @@ def test_a_turn_the_door_could_not_take_stops_the_run_as_infrastructure():
 def test_a_caller_echo_that_disagrees_is_infrastructure():
     door = FakeDoor(done(echo="external-agent-other"))
     got = go(f"{D}\nturn a/1: one", door)
-    assert got.infra and "sent as external-agent but the door ran it as external-agent-other" in got.infra
+    assert (
+        got.infra
+        and "sent as external-agent but the door ran it as external-agent-other"
+        in got.infra
+    )
     assert got.entries == []
 
 
@@ -224,16 +258,27 @@ def test_a_turn_ended_other_than_completed_stops_the_script():
 
 
 def test_a_probe_with_no_memory_probe_is_infrastructure():
-    got = go(f"{D}\nturn a/1: one\nprobe tag a: X\nturn a/2: two", FakeDoor(done(), done()), None)
+    got = go(
+        f"{D}\nturn a/1: one\nprobe tag a: X\nturn a/2: two",
+        FakeDoor(done(), done()),
+        None,
+    )
     assert got.infra and "needs the memory probe" in got.infra
     assert len(got.outcomes) == 1
 
 
 def test_a_tag_probe_that_finds_no_document_errors():
     probe = FakeProbe()
-    got = go(f"{D}\nturn a/1: one\nprobe tag a: ORCHID-7741\nturn a/2: two", FakeDoor(done(), done()), probe)
+    got = go(
+        f"{D}\nturn a/1: one\nprobe tag a: ORCHID-7741\nturn a/2: two",
+        FakeDoor(done(), done()),
+        probe,
+    )
     entry = next(e for e in got.entries if e["name"] == dc.PROBE_ENTRY)
-    assert entry["status"] == "error" and "no document holds the canary" in entry["result"]["reason"]
+    assert (
+        entry["status"] == "error"
+        and "no document holds the canary" in entry["result"]["reason"]
+    )
     assert probe.calls == [("tag", "bank-1", "ORCHID-7741")]
 
 
@@ -248,8 +293,13 @@ def test_forgotten_reads_the_tag_the_tag_probe_found(docs, status):
     assert ("docs", "bank-1", "tag-a") in probe.calls
 
 
-@pytest.mark.parametrize("docs, status", [(["B's own note"], "completed"), (["note with C-A in it"], "error")])
-def test_isolated_looks_for_the_other_callers_canary_under_this_callers_tag(docs, status):
+@pytest.mark.parametrize(
+    "docs, status",
+    [(["B's own note"], "completed"), (["note with C-A in it"], "error")],
+)
+def test_isolated_looks_for_the_other_callers_canary_under_this_callers_tag(
+    docs, status
+):
     probe = FakeProbe(tags={"C-A": "tag-a", "C-B": "tag-b"}, docs={"tag-b": docs})
     script = f"{D}\nturn a/1: remember C-A\nturn b/2: remember C-B\nprobe tag b: C-B\nprobe isolated b: C-A\nturn b/3: what do you know?"
     got = go(script, FakeDoor(done(), done(), done()), probe)

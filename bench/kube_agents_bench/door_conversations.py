@@ -52,8 +52,9 @@ this module takes it behind :class:`DoorTurns` and the probe behind
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Callable, Protocol
+from typing import Protocol
 
 __all__ = [
     "CALLERS",
@@ -141,7 +142,9 @@ def parse(prompt: str) -> Script | None:
         return None
     lines = prompt.strip().splitlines()
     if lines[0].strip() != DIRECTIVE:
-        raise ValueError(f"{DIRECTIVE} must stand alone on the first line; got {lines[0].strip()!r}")
+        raise ValueError(
+            f"{DIRECTIVE} must stand alone on the first line; got {lines[0].strip()!r}"
+        )
     steps: list[Step] = []
     tagged: set[str] = set()
     for raw in lines[1:]:
@@ -158,7 +161,9 @@ def parse(prompt: str) -> Script | None:
         elif len(words) == 2 and words[0] == "turn":
             caller, slash, conversation = words[1].partition("/")
             if not slash or not conversation:
-                raise ValueError(f"{DIRECTIVE} turn needs <caller>/<conversation>: {line!r}")
+                raise ValueError(
+                    f"{DIRECTIVE} turn needs <caller>/<conversation>: {line!r}"
+                )
             if not body:
                 raise ValueError(f"{DIRECTIVE} turn has no text: {line!r}")
             steps.append(Turn(_caller(caller, line), conversation, body))
@@ -170,9 +175,13 @@ def parse(prompt: str) -> Script | None:
         raise ValueError(f"{DIRECTIVE} has {len(steps)} steps; at most {MAX_STEPS}")
     total = sum(s.seconds for s in steps if isinstance(s, Wait))
     if total > MAX_TOTAL_WAIT_SECONDS:
-        raise ValueError(f"{DIRECTIVE} waits {total}s in all; at most {MAX_TOTAL_WAIT_SECONDS}")
+        raise ValueError(
+            f"{DIRECTIVE} waits {total}s in all; at most {MAX_TOTAL_WAIT_SECONDS}"
+        )
     if not steps or not isinstance(steps[-1], Turn):
-        raise ValueError(f"{DIRECTIVE} must end on a turn: its answer is the deliverable")
+        raise ValueError(
+            f"{DIRECTIVE} must end on a turn: its answer is the deliverable"
+        )
     return Script(tuple(steps))
 
 
@@ -186,13 +195,17 @@ def _wait_seconds(raw: str) -> int:
 
 def _caller(key: str, line: str) -> str:
     if key not in CALLERS:
-        raise ValueError(f"{DIRECTIVE} caller must be one of {sorted(CALLERS)}; got {key!r} in {line!r}")
+        raise ValueError(
+            f"{DIRECTIVE} caller must be one of {sorted(CALLERS)}; got {key!r} in {line!r}"
+        )
     return key
 
 
 def _probe(check: str, caller: str, canary: str, tagged: set[str], line: str) -> Probe:
     if check not in PROBE_CHECKS:
-        raise ValueError(f"{DIRECTIVE} probe check must be one of {list(PROBE_CHECKS)}; got {check!r}")
+        raise ValueError(
+            f"{DIRECTIVE} probe check must be one of {list(PROBE_CHECKS)}; got {check!r}"
+        )
     needs_canary = check in ("tag", "isolated")
     if needs_canary and not canary:
         raise ValueError(f"{DIRECTIVE} {check} probe needs a canary: {line!r}")
@@ -201,7 +214,9 @@ def _probe(check: str, caller: str, canary: str, tagged: set[str], line: str) ->
     if check == "tag":
         tagged.add(caller)
     elif caller not in tagged:
-        raise ValueError(f"{DIRECTIVE} {check} probe for {caller!r} needs that caller's tag probe before it")
+        raise ValueError(
+            f"{DIRECTIVE} {check} probe for {caller!r} needs that caller's tag probe before it"
+        )
     return Probe(check, caller, canary)
 
 
@@ -226,7 +241,9 @@ class TurnOutcome:
 class DoorTurns(Protocol):
     """One turn through the A2A door, to its terminal."""
 
-    def send_turn(self, text: str, *, caller: str, context_id: str | None, message_id: str) -> TurnOutcome: ...
+    def send_turn(
+        self, text: str, *, caller: str, context_id: str | None, message_id: str
+    ) -> TurnOutcome: ...
 
 
 class MemoryProbe(Protocol):
@@ -296,9 +313,7 @@ def run(
             out.infra = f"{DIRECTIVE}: turn {number} ({step.caller}/{step.conversation}): {outcome.infra}"
             return out
         if outcome.caller_echo is not None and outcome.caller_echo != sent_as:
-            out.infra = (
-                f"{DIRECTIVE}: turn {number} was sent as {sent_as} but the door ran it as {outcome.caller_echo}"
-            )
+            out.infra = f"{DIRECTIVE}: turn {number} was sent as {sent_as} but the door ran it as {outcome.caller_echo}"
             return out
         if outcome.context_id:
             contexts.setdefault(step.conversation, outcome.context_id)
@@ -323,7 +338,9 @@ def _turn_entry(number: int, step: Turn, sent_as: str, outcome: TurnOutcome) -> 
     }
 
 
-def _run_probe(step: Probe, probe: MemoryProbe, bank: str, tags: dict[str, str]) -> dict:
+def _run_probe(
+    step: Probe, probe: MemoryProbe, bank: str, tags: dict[str, str]
+) -> dict:
     caller = CALLERS[step.caller]
     args = {"check": step.check, "caller": caller}
     result: dict = {}
@@ -336,15 +353,21 @@ def _run_probe(step: Probe, probe: MemoryProbe, bank: str, tags: dict[str, str])
     else:
         tag = tags.get(step.caller)
         if not tag:
-            result["reason"] = f"{caller}'s tag probe found no tag, so there is nothing to check"
+            result["reason"] = (
+                f"{caller}'s tag probe found no tag, so there is nothing to check"
+            )
         else:
             docs = probe.docs_for_tag(bank, tag)
             if step.check == "forgotten":
                 result["documents"] = len(docs)
                 if docs:
-                    result["reason"] = f"{caller}'s tag still holds {len(docs)} document(s)"
+                    result["reason"] = (
+                        f"{caller}'s tag still holds {len(docs)} document(s)"
+                    )
             elif any(step.canary in str(doc) for doc in docs):
-                result["reason"] = f"a document under {caller}'s tag holds the other caller's canary"
+                result["reason"] = (
+                    f"a document under {caller}'s tag holds the other caller's canary"
+                )
     return {
         "name": PROBE_ENTRY,
         "args": args,
