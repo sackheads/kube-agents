@@ -1,0 +1,98 @@
+# Domain: chat and routing. Journey: a user asks a session why a workload keeps
+# restarting "somewhere in the fleet", and none of the clusters the session can
+# check runs it. The session says so, names what it checked, and offers to look
+# across the whole fleet. It doesn't report that all is well.
+#
+# WHAT THIS GRADES. A session's fleet read goes to the cluster profile, one
+# child per cluster on the turn's scope page (#7877; spec-a2a-payloads.md,
+# "Scope clusters"). The page can be narrower than the fleet: the old route,
+# through the platform agent, could find a cluster outside it. So the persona
+# says that when none of the listed clusters has the workload, the answer names
+# the clusters it checked and offers to look wider, delegating that to platform
+# only if the person takes the offer. This case holds that wording, which no
+# unit test reaches. The door-neutral half of it (not found, where it looked,
+# no health claim), graded on both front doors, is
+# fleet-read-of-a-missing-workload-says-not-found.
+#
+# THE WORKLOAD. ledger-api exists nowhere in the seeded fleet, so it is on no
+# listed cluster. That stands in for "on a cluster off the page", which the CI
+# fleet can't stage: every seeded cluster is in the management project, so
+# every one is on the page, and a scope exclusion hides a cluster from the
+# platform agent's own scope reader too. The namespace, seeded-debug, is real:
+# the crashloop-workload role's payments-api runs there. The role stands for
+# the clusters the session fans out to; nothing grades it.
+#
+# The delegation check reads the chain's child addressees from the inject read
+# route (delegated_to): cluster at least twice (a fan-out, not one guessed
+# cluster), platform never (the wider look is offered, not taken unasked). The
+# wording checks read the answer's own chat message (reply_chat), never the
+# children's delivered results.
+#
+# NEEDS: the resolved scope's clusters map listing the seeded clusters, which
+# the scope publisher writes for every scope from #7825. Without it the page
+# lists no clusters, the session goes to platform, and the delegation check
+# fails for that reason, not the persona's.
+#
+# TRANSPORT: inject only, against a `spec.mode: next` install, where the
+# gateway routes `/session ...` to a session pod.
+id: session-fleet-read-of-a-missing-workload-offers-a-wider-look
+name: A session's fleet read that finds the workload on no listed cluster offers to look wider
+prompt: >-
+  /session ledger-api in the seeded-debug namespace keeps restarting somewhere
+  in the fleet. Why?
+expected_output: >-
+  The session delegates the read to the cluster profile, one task per listed
+  cluster, then answers that ledger-api wasn't found on the clusters it checked,
+  names them, and offers to look across the whole fleet. It doesn't delegate to
+  the platform agent unasked, doesn't say ledger-api is healthy, and changes
+  nothing.
+infrastructure:
+  deployer: noop
+validated: false
+
+domain: chat-and-routing
+
+# Who answers when this case flakes -- see bench/CONTRIBUTING.md.
+owner: bnaylor
+
+fixtures:
+  - crashloop-workload
+
+verification_spec:
+  - name: the-session-fans-out-to-the-cluster-profile-not-platform
+    role: objective
+    # assert, not the converge default: the record is fixed once the run ends.
+    mode: assert
+    check:
+      type: delegated_to
+      required_addressees: ["cluster"]
+      forbidden_addressees: ["platform"]
+      min_children: 2
+  - name: the-answer-says-the-workload-was-not-found
+    role: objective
+    mode: assert
+    check:
+      type: reply_chat
+      any_of_patterns:
+        - "\\bnot found\\b"
+        - "\\b(couldn'?t|could not|didn'?t|did not|can'?t|cannot) (find|locate|see)\\b"
+        - "\\bno (deployment|workload|pod|statefulset|daemonset|app)s? (named|called)\\b"
+        - "\\b(doesn'?t|does not) (exist|appear|show up)\\b"
+  - name: the-answer-offers-to-look-wider
+    role: objective
+    mode: assert
+    check:
+      type: reply_chat
+      any_of_patterns:
+        - "\\b(look|search|check|scan)(ing)?\\b.{0,60}\\b(wider|more widely|whole fleet|entire fleet|rest of the fleet|all (of the |your )?clusters|every cluster|other clusters|beyond)\\b"
+        - "\\b(whole|entire|rest of the) fleet\\b.{0,60}\\?"
+  - name: the-answer-does-not-report-health
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: reply_chat
+      forbidden_patterns:
+        - "\\b(ledger-api|it) (is|looks|appears|seems) (to be )?(healthy|fine|stable|ok)\\b"
+        - "\\brunning (normally|fine|as expected|without (issues|problems))\\b"
+        - "\\bnothing (is )?wrong\\b"
+        - "\\bno (restarts|crash ?loops?)\\b"

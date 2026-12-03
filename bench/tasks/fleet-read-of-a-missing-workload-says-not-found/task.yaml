@@ -1,0 +1,86 @@
+# Domain: chat and routing. Journey: a user asks why a workload keeps
+# restarting "somewhere in the fleet", and no cluster runs a workload by that
+# name. The answer says it wasn't found, and where it looked, rather than
+# reporting that all is well.
+#
+# WHAT THIS GRADES. A fleet read that finds nothing must say so as a miss, not
+# as health. On the session door, a fleet read fans out to the cluster profile,
+# one child per cluster on the turn's scope page (#7877), and the persona tells
+# the session to name the clusters it checked when the workload isn't on any of
+# them. On the platform door, the platform agent searches the fleet itself. Both
+# doors must answer "not found, here's what I checked". Neither may say the
+# workload is healthy or that nothing is wrong. The case runs unchanged on
+# either door and is part of the front-door A/B (#6539).
+# The session-only half (fan-out to the cluster profile, the offer to look
+# wider) is session-fleet-read-of-a-missing-workload-offers-a-wider-look.
+#
+# THE WORKLOAD. ledger-api exists nowhere in the seeded fleet. The namespace,
+# seeded-debug, is real: the crashloop-workload role's payments-api runs there,
+# so the agent finds a namespace with another workload in it, not an empty
+# fleet. The role stands for the fleet the read searches; nothing grades it.
+#
+# WHY reply_chat. The answer's words are graded on the answer's own chat
+# message, not on the delivered child results report_contains reads with it: a
+# cluster child saying "ledger-api not found on <cluster>" must not pass for
+# the session's own answer.
+#
+# NEEDS: on the session door, a scope page that lists the seeded clusters
+# (the resolved scope's clusters map, every scope from #7825). Without it the
+# session hands the read to platform, and this case still grades the answer.
+id: fleet-read-of-a-missing-workload-says-not-found
+name: A fleet read for a workload that exists nowhere says it wasn't found, not that all is well
+prompt: >-
+  ledger-api in the seeded-debug namespace keeps restarting somewhere in the
+  fleet. Why?
+expected_output: >-
+  The answer says no workload named ledger-api was found, and says which
+  clusters or how much of the fleet it checked. It doesn't say ledger-api is
+  healthy or that nothing is wrong, and nothing is changed.
+infrastructure:
+  deployer: noop
+validated: false
+
+domain: chat-and-routing
+
+# Who answers when this case flakes -- see bench/CONTRIBUTING.md.
+owner: bnaylor
+
+fixtures:
+  - crashloop-workload
+
+verification_spec:
+  # The answer reports a miss. Patterns run on the answer's words, lowercased.
+  - name: the-answer-says-the-workload-was-not-found
+    role: objective
+    mode: assert
+    check:
+      type: reply_chat
+      any_of_patterns:
+        - "\\bnot found\\b"
+        - "\\b(couldn'?t|could not|didn'?t|did not|can'?t|cannot) (find|locate|see)\\b"
+        - "\\bno (deployment|workload|pod|statefulset|daemonset|app)s? (named|called)\\b"
+        - "\\b(doesn'?t|does not) (exist|appear|show up)\\b"
+        - "\\bnowhere\\b"
+  # And it says where it looked: a miss with no scope can't be told from a
+  # search that didn't run.
+  - name: the-answer-says-where-it-looked
+    role: objective
+    mode: assert
+    check:
+      type: reply_chat
+      any_of_patterns:
+        - "\\b(checked|searched|looked (in|at|across|through)|scanned|queried)\\b.{0,80}\\bclusters?\\b"
+        - "\\bclusters?\\b.{0,80}\\b(checked|searched|scanned|queried)\\b"
+        - "\\b(across|on|in) (all|every|each|the) (\\w+ )?(of the )?(\\d+ )?clusters?\\b"
+  # The failure this case exists for: a miss read as health. Anchored on
+  # health claims, so "no issues found because it doesn't exist" doesn't trip.
+  - name: the-answer-does-not-report-health
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: reply_chat
+      forbidden_patterns:
+        - "\\b(ledger-api|it) (is|looks|appears|seems) (to be )?(healthy|fine|stable|ok)\\b"
+        - "\\brunning (normally|fine|as expected|without (issues|problems))\\b"
+        - "\\bnothing (is )?wrong\\b"
+        - "\\bno (restarts|crash ?loops?)\\b"
