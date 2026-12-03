@@ -1103,8 +1103,12 @@ func wakeText(state lib.TaskState, childID, ask string, turns []string, result, 
 }
 
 // wakeCardsPendingNote is added to a completed wake when the delegated child
-// handed work to kanban cards whose report posts to the conversation.
-const wakeCardsPendingNote = "The delegated turn handed work to a Cluster Agent card. That card's report posts into this conversation on its own; if it is not above yet, it is still to come."
+// handed work to kanban cards whose report posts to the conversation. The
+// card's report never wakes the session (only a child's terminal does), so
+// the note says so: a wake that read "still to come" as its own errand
+// answered "I'll share the cause once the check finishes", a follow-up it
+// can't deliver, in place of saying where the report will appear (#7877).
+const wakeCardsPendingNote = "The delegated turn handed work to a Cluster Agent card. That card's report posts into this conversation on its own when the card finishes; you won't be woken for it and can't pass it on yourself. If it is not above yet, say plainly that the check is still running and that its report will appear in this conversation, and don't offer to follow up with it."
 
 // handedOff is cardsPending's other signal: the task published
 // lib.ArtifactHandoff, which the hermes-bridge does on every chat route,

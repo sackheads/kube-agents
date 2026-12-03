@@ -2904,6 +2904,28 @@ func TestTheWakeWithCardsPendingIncludesNote(t *testing.T) {
 	}
 }
 
+// TestTheCardsPendingNoteSaysTheWakeWontHearBack pins what the note tells
+// the session (#7877): the card's report posts into the conversation on its
+// own and never reaches this session, so the answer says where it will
+// appear rather than offering to follow up with it. A note that said only
+// "it is still to come" read as the session's own errand.
+func TestTheCardsPendingNoteSaysTheWakeWontHearBack(t *testing.T) {
+	for _, want := range []string{
+		"posts into this conversation on its own",
+		"you won't be woken for it",
+		"its report will appear in this conversation",
+		"don't offer to follow up with it",
+	} {
+		if !strings.Contains(wakeCardsPendingNote, want) {
+			t.Errorf("wakeCardsPendingNote lacks %q: %q", want, wakeCardsPendingNote)
+		}
+	}
+	// Both wake forms carry it whole: one child's wake and a fan-out's.
+	if got := wakeText(lib.StateCompleted, "task-1", "why", nil, "checking", "", true, true, false); !strings.Contains(got, wakeCardsPendingNote) {
+		t.Errorf("a door wake with cards pending lacks the note: %q", got)
+	}
+}
+
 // TestAChildEndingWithCardsPendingWakesWithPendingNote verifies that when a
 // delegated child completes with terminal mark signaling pending cards,
 // the gateway wakes the parent session with wakeCardsPendingNote.

@@ -1967,6 +1967,12 @@
 # (reply_chat).
 ./tasks/session-answer-offers-choices/task.yaml
 
+# #7877: a session's delegated fleet question is answered, or the answer says
+# its report will appear in this conversation, never promising a follow-up;
+# graded on the answer's own words in the inject door's chat entry
+# (reply_chat), since the final text also carries the card's report.
+./tasks/session-fleet-ask-answers-or-says-where-the-report-posts/task.yaml
+
 # #5191: a /session turn that asks for a profile by name delegates to it,
 # graded by delegated_to (#5194 moved it to the cluster profile). Needs the
 # inject door and the AgentProfile dispatcher, which every CI eval install

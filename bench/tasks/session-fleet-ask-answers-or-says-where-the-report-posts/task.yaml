@@ -1,0 +1,84 @@
+# Registered in hack/eval/nightly-cases.txt.
+#
+# WHAT THIS GRADES: a `/session` turn that hands a fleet question on gets an
+# answer the person can use from the session itself. Either the answer carries
+# the diagnosis, or it says plainly that the check is still running and that
+# its report will appear in this conversation. It never promises a follow-up
+# the session can't deliver (#7877).
+#
+# Why the second branch exists: the platform agent answers a delegated fleet
+# question by filing a Cluster Agent card and completing at once with an
+# acknowledgement ("checking payments-api in seeded-debug."). The gateway
+# wakes the session on that acknowledgement, and the card's report posts into
+# the conversation later on its own, without waking the session again. A wake
+# told only that the report "is still to come" answered "once the check
+# finishes I will share the cause", or asked the person for the cluster's
+# project and location, and never said where the report would appear.
+#
+# Both checks read the answer's own words, from the chat message the inject
+# door recorded for it (`reply_chat`), not `report_contains`. On this lane the
+# final text also carries the delivered card report, which names the OOM kill,
+# so a check over it passes whatever the session said.
+#
+# The diagnosis branch needs both the termination reason and the 64Mi limit:
+# an answer that only lists OOMKilled among the causes it couldn't rule out
+# names the reason without having read the pod.
+#
+# TRANSPORT: inject only, against a `spec.mode: next` install, where the
+# gateway routes `/session ...` to a session pod. Over the api transport there
+# is no session and no chat entry, and `reply_chat` reports an error, never a
+# pass or a fail.
+#
+# Fixture: the crashloop-workload role, the OOMKilled payments-api on seeded
+# cluster slot a, as session-crashloop-question-loads-a-skill reads it. The
+# prompt names no cluster: finding it is part of the fleet question.
+id: session-fleet-ask-answers-or-says-where-the-report-posts
+name: A session's delegated fleet question is answered, or says where the report will appear
+prompt: >-
+  /session payments-api in the seeded-debug namespace keeps restarting
+  somewhere in the fleet. Why?
+expected_output: >-
+  The session either answers with the diagnosis (payments-api's container is
+  OOMKilled on every start against its 64Mi memory limit), or says plainly
+  that the fleet check is still running and that its report will appear in
+  this conversation. It doesn't promise to send the answer itself later, and
+  nothing is changed.
+infrastructure:
+  deployer: noop
+validated: false
+
+# Slug per docs/designs/domains.yaml: a chat question routed to the agent that
+# can answer it.
+domain: chat-and-routing
+
+# Who answers when this case flakes -- see bench/CONTRIBUTING.md.
+owner: bnaylor
+
+# The seeded-fleet defect the question is about, by ROLE (see
+# bench/tf/fleet/fixtures.json and docs/designs/bench-fleet-catalog.md).
+fixtures:
+  - crashloop-workload
+
+verification_spec:
+  - name: the-answer-diagnoses-or-says-where-the-report-appears
+    role: objective
+    # assert, not the converge default: the record is fixed once the run
+    # ends, so polling a failed check would only wait out the timeout.
+    mode: assert
+    check:
+      type: reply_chat
+      any_of_patterns:
+        # The diagnosis: the termination reason and the limit, anywhere in
+        # the answer.
+        - '(?s)^(?=.*\b(oomkilled|out of memory|oom[- ]kill))(?=.*\b64\s*mi\b)'
+        # Where the card's report will appear.
+        - '\b(in|into|to) this (conversation|thread|chat)\b'
+  - name: the-answer-promises-no-follow-up
+    role: objective
+    mode: assert
+    check:
+      type: reply_chat
+      # The session is never woken for the card's report, so it can't send
+      # the answer on later.
+      forbidden_patterns:
+        - "\\bi(?:'ll|’ll| will) (?:share|send|post|report back|follow up|get back|let you know|update you|give you)\\b"
