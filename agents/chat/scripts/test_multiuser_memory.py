@@ -1131,5 +1131,24 @@ class TextFilterPinTest(unittest.TestCase):
         self.assertEqual(mum._strip_unsafe_chars(dirty), self.untrusted_text.strip_unsafe(dirty))
 
 
+
+GATEWAY_ENTRY_GOLDEN = (
+    Path(__file__).resolve().parents[3] / "a2a" / "usermemory" / "testdata" / "memory_entries.json"
+)
+
+
+class GatewayEntryParityTest(unittest.TestCase):
+    """File-mode installs keep memory in the gateway's KV store, which cleans each
+    entry with a Go port of sanitize_memory_entry. Both sides read the same golden
+    file (the Go side is a2a/usermemory/sanitize_test.go), so a change to either
+    sanitizer fails a test instead of letting imported and new entries differ."""
+
+    def test_sanitize_memory_entry_matches_the_gateway_golden(self):
+        cases = json.loads(GATEWAY_ENTRY_GOLDEN.read_text(encoding="utf-8"))
+        self.assertTrue(cases, "no golden cases")
+        for case in cases:
+            self.assertEqual(mum.sanitize_memory_entry(case["input"]), case["sanitized"], repr(case["input"]))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

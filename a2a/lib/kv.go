@@ -23,6 +23,13 @@ const FeedbackBucket = "feedback"
 // is the only reader and writer; provision and seed list its keys).
 const PeopleBucket = "people"
 
+// UserMemoryBucket is the KV bucket holding per-user memory on installs that
+// keep it in files rather than Hindsight: one bounded note per person and one
+// shared note (provisioned by the deployment with no max age, since a note
+// lives until it's forgotten; the gateway's user is the only reader and
+// writer).
+const UserMemoryBucket = "user-memory"
+
 // ScheduledReportsBucket is the KV bucket holding one record per finished
 // unattended run on a schedule trigger: the report, whether it was posted,
 // and where (docs/designs/scheduling-on-profiles.md section 4). Provisioned by

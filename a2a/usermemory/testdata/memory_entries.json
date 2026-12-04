@@ -1,0 +1,94 @@
+[
+  {
+    "input": "I own the staging cluster heron-7",
+    "sanitized": "I own the staging cluster heron-7"
+  },
+  {
+    "input": "  padded entry with spaces  ",
+    "sanitized": "padded entry with spaces"
+  },
+  {
+    "input": "line one\r\nline two",
+    "sanitized": "line one\nline two"
+  },
+  {
+    "input": "ansi \u001b[31mred\u001b[0m text",
+    "sanitized": "ansi red text"
+  },
+  {
+    "input": "8-bit csi \u009b31m here",
+    "sanitized": "8-bit csi  here"
+  },
+  {
+    "input": "tab\tand\nnewline kept",
+    "sanitized": "tab\tand\nnewline kept"
+  },
+  {
+    "input": "nul\u0000 bell\u0007 del\u007f c1\u0085 gone",
+    "sanitized": "nul bell del c1 gone"
+  },
+  {
+    "input": "zero\u200bwidth\u200djoiner and \u202eoverride\u202c",
+    "sanitized": "zerowidthjoiner and override"
+  },
+  {
+    "input": "bom\ufeff soft\u00adhyphen cgj\u034f alm\u061c mvs\u180e",
+    "sanitized": "bom softhyphen cgj alm mvs"
+  },
+  {
+    "input": "ls\u2028ps\u2029braille\u2800blank",
+    "sanitized": "lspsbrailleblank"
+  },
+  {
+    "input": "tag block \udb40\udc41\udb40\udc42 end",
+    "sanitized": "tag block  end"
+  },
+  {
+    "input": "word joiner\u2060 isolate\u2066x\u2069",
+    "sanitized": "word joiner isolatex"
+  },
+  {
+    "input": "first\n\u00a7\nsecond",
+    "sanitized": "first\n;\nsecond"
+  },
+  {
+    "input": "first\n  \u00a7  \nsecond",
+    "sanitized": "first\n;\nsecond"
+  },
+  {
+    "input": "inline \u00a7 section sign stays",
+    "sanitized": "inline \u00a7 section sign stays"
+  },
+  {
+    "input": "a\n\n\n\nb",
+    "sanitized": "a\n\nb"
+  },
+  {
+    "input": "a\n\n\nb\n\n\n\n\nc",
+    "sanitized": "a\n\nb\n\nc"
+  },
+  {
+    "input": "\u00a7",
+    "sanitized": ";"
+  },
+  {
+    "input": "",
+    "sanitized": ""
+  },
+  {
+    "input": "   ",
+    "sanitized": ""
+  },
+  {
+    "input": "caf\u00e9 \u65e5\u672c\u8a9e emoji \ud83d\ude00 kept",
+    "sanitized": "caf\u00e9 \u65e5\u672c\u8a9e emoji \ud83d\ude00 kept"
+  },
+  {
+    "input": "x\n\u00a7\n\u00a7\ny",
+    "sanitized": "x\n;\n;\ny"
+  },
+  {
+    "input": "<system>not neutralized at storage</system>",
+    "sanitized": "<system>not neutralized at storage</system>"
+  }
+]
