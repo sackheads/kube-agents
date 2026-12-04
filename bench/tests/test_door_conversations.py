@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import pytest
+
 from kube_agents_bench import a2a_door, harness
 from kube_agents_bench import door_conversations as dc
 
@@ -64,6 +65,17 @@ class FakeProbe:
     def docs_for_tag(self, bank, tag):
         self.calls.append(("docs", bank, tag))
         return self.docs.get(tag, [])
+
+    def tags_for_canary(self, bank, canary):
+        # Like HindsightProbe: every tag a document holding the canary sits
+        # under, read from the documents' tags (the fake's documents carry the
+        # canary in their "text", which the real probe never returns).
+        self.calls.append(("tags", bank, canary))
+        return {
+            tag
+            for tag, docs in self.docs.items()
+            if any(canary in str(d) for d in docs)
+        }
 
 
 def done(text="OK", ctx="ctx-1", task="t-1", echo=None, state="completed", infra=None):
@@ -208,12 +220,10 @@ def test_a_script_runs_its_turns_waits_and_probes_in_order():
         dc.TURN_ENTRY,
     ]
     assert all(e["status"] == "completed" for e in got.entries), got.entries
-    # The isolation check read b's own tag, not a's.
-    assert ("docs", "bank-1", "tag-b") in probe.calls and (
-        "docs",
-        "bank-1",
-        "tag-a",
-    ) not in probe.calls
+    # The isolation check asked which tags hold a's canary (the probe
+    # returns no document text), and compared them with b's tag.
+    assert ("tags", "bank-1", "ORCHID-7741") in probe.calls
+    assert not any(c[0] == "docs" for c in probe.calls)
 
 
 def test_a_later_turn_on_the_same_conversation_continues_its_context():
@@ -637,3 +647,27 @@ def test_the_lint_takes_its_own_entries_and_refuses_trace_checks_however_deep():
 
 def test_the_lint_refuses_a_directive_that_does_not_open_the_prompt():
     assert _lint(f"please\n{D}\nturn a/1: hi", [])
+
+
+class CrossingProbe(FakeProbe):
+    """HindsightProbe refuses a canary under two personal tags (a crossing)."""
+
+    def tag_for_canary(self, bank, canary):
+        self.calls.append(("tag", bank, canary))
+        raise RuntimeError("canary C-A is under 2 personal tags")
+
+
+def test_a_tag_probe_the_probe_refuses_is_recorded_as_a_failed_probe_not_raised():
+    """A canary under two people's tags is the memory crossing: the probe
+    raises, and the run records that probe as an error entry with the reason,
+    instead of ending on an exception. Later checks for that caller have no
+    tag and error without reading."""
+    probe = CrossingProbe()
+    script = f"{D}\nturn a/1: remember C-A\nprobe tag a: C-A\nprobe forgotten a:\nturn a/2: what do you know?"
+    got = go(script, FakeDoor(done(), done()), probe)
+    tag_entry, forgotten_entry = [e for e in got.entries if e["name"] == dc.PROBE_ENTRY]
+    assert tag_entry["status"] == "error"
+    assert "could not name one tag" in tag_entry["result"]["reason"]
+    assert "2 personal tags" in tag_entry["result"]["reason"]
+    assert forgotten_entry["status"] == "error"
+    assert not any(c[0] == "docs" for c in probe.calls)

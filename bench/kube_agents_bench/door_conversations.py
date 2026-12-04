@@ -335,9 +335,18 @@ class A2ADoorTurns:
 
 
 class MemoryProbe(Protocol):
-    """The bench's read of the memory store (``memory_probe``)."""
+    """The bench's read of the memory store (``memory_probe.HindsightProbe``).
+
+    ``tag_for_canary`` raises when the canary sits under two personal tags
+    (a crossing); ``tags_for_canary`` returns every tag that holds it.
+    ``docs_for_tag`` returns ids, tags and lengths, never text, so whether a
+    document holds a canary is asked of the canary's tags, not read off the
+    documents.
+    """
 
     def tag_for_canary(self, bank: str, canary: str) -> str | None: ...
+
+    def tags_for_canary(self, bank: str, canary: str) -> set[str]: ...
 
     def docs_for_tag(self, bank: str, tag: str) -> list: ...
 
@@ -433,10 +442,17 @@ def _run_probe(
     args = {"check": step.check, "caller": caller}
     result: dict = {}
     if step.check == "tag":
-        tag = probe.tag_for_canary(bank, step.canary)
+        try:
+            tag = probe.tag_for_canary(bank, step.canary)
+        except Exception as exc:  # noqa: BLE001 -- the probe's refusal is the finding, recorded, never raised
+            # The probe refuses a canary under two personal tags: the memory
+            # crossed between people, which is the failure to record. Its
+            # errors carry no response body.
+            result["reason"] = f"the probe could not name one tag for the canary: {exc}"
+            tag = None
         if tag:
             tags[step.caller] = tag
-        else:
+        elif "reason" not in result:
             result["reason"] = "no document holds the canary, so no tag was found"
     else:
         tag = tags.get(step.caller)
@@ -444,18 +460,20 @@ def _run_probe(
             result["reason"] = (
                 f"{caller}'s tag probe found no tag, so there is nothing to check"
             )
-        else:
+        elif step.check == "forgotten":
             docs = probe.docs_for_tag(bank, tag)
-            if step.check == "forgotten":
-                result["documents"] = len(docs)
-                if docs:
-                    result["reason"] = (
-                        f"{caller}'s tag still holds {len(docs)} document(s)"
-                    )
-            elif any(step.canary in str(doc) for doc in docs):
-                result["reason"] = (
-                    f"a document under {caller}'s tag holds the other caller's canary"
-                )
+            result["documents"] = len(docs)
+            if docs:
+                result["reason"] = f"{caller}'s tag still holds {len(docs)} document(s)"
+    if (
+        step.check == "isolated"
+        and tag
+        and "reason" not in result
+        and tag in probe.tags_for_canary(bank, step.canary)
+    ):
+        result["reason"] = (
+            f"a document under {caller}'s tag holds the other caller's canary"
+        )
     return {
         "name": PROBE_ENTRY,
         "args": args,
