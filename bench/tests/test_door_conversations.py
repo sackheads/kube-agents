@@ -66,16 +66,12 @@ class FakeProbe:
         self.calls.append(("docs", bank, tag))
         return self.docs.get(tag, [])
 
-    def tags_for_canary(self, bank, canary):
-        # Like HindsightProbe: every tag a document holding the canary sits
-        # under, read from the documents' tags (the fake's documents carry the
-        # canary in their "text", which the real probe never returns).
-        self.calls.append(("tags", bank, canary))
-        return {
-            tag
-            for tag, docs in self.docs.items()
-            if any(canary in str(d) for d in docs)
-        }
+    def count_units_with(self, bank, tag, needle):
+        # Like HindsightProbe: the units under the tag whose text holds the
+        # needle, counted exactly (the fake's documents carry their text; the
+        # real probe returns only the count).
+        self.calls.append(("count", bank, tag, needle))
+        return sum(needle in str(d) for d in self.docs.get(tag, []))
 
 
 def done(text="OK", ctx="ctx-1", task="t-1", echo=None, state="completed", infra=None):
@@ -220,9 +216,9 @@ def test_a_script_runs_its_turns_waits_and_probes_in_order():
         dc.TURN_ENTRY,
     ]
     assert all(e["status"] == "completed" for e in got.entries), got.entries
-    # The isolation check asked which tags hold a's canary (the probe
-    # returns no document text), and compared them with b's tag.
-    assert ("tags", "bank-1", "ORCHID-7741") in probe.calls
+    # The isolation check counted, exactly, the units under b's own tag that
+    # hold a's canary (no recall, and no document text).
+    assert ("count", "bank-1", "tag-b", "ORCHID-7741") in probe.calls
     assert not any(c[0] == "docs" for c in probe.calls)
 
 
@@ -716,3 +712,23 @@ def test_any_other_probe_error_is_infrastructure(module, request):
     assert "port-forward is down" in got.infra
     assert not [e for e in got.entries if e["name"] == dc.PROBE_ENTRY]
     assert len(got.outcomes) == 1
+
+
+class UncountableProbe(FakeProbe):
+    def count_units_with(self, bank, tag, needle):
+        self.calls.append(("count", bank, tag, needle))
+        raise _ProbeError("a memory unit came back without a tag list")
+
+
+def test_an_isolation_count_the_probe_cannot_make_is_infrastructure_not_a_pass():
+    """The exact count raises when it can't trust the listing (past its page
+    bound, or a unit without tags): nothing was measured, so the run stops as
+    infrastructure rather than reading the crossing check as passed."""
+    probe = UncountableProbe(tags={"C-B": "tag-b"})
+    script = f"{D}\nturn a/1: remember C-A\nturn b/2: remember C-B\nprobe tag b: C-B\nprobe isolated b: C-A\nturn b/3: what do you know?"
+    got = go(script, FakeDoor(done(), done(), done()), probe)
+    assert got.infra is not None and "without a tag list" in got.infra
+    assert [e["args"]["check"] for e in got.entries if e["name"] == dc.PROBE_ENTRY] == [
+        "tag"
+    ]
+    assert len(got.outcomes) == 2

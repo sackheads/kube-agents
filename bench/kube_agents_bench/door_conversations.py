@@ -337,16 +337,17 @@ class A2ADoorTurns:
 class MemoryProbe(Protocol):
     """The bench's read of the memory store (``memory_probe.HindsightProbe``).
 
-    ``tag_for_canary`` raises when the canary sits under two personal tags
-    (a crossing); ``tags_for_canary`` returns every tag that holds it.
-    ``docs_for_tag`` returns ids, tags and lengths, never text, so whether a
-    document holds a canary is asked of the canary's tags, not read off the
-    documents.
+    ``tag_for_canary`` is a low-budget recall: it raises when the canary sits
+    under two personal tags (a crossing), and a miss is not proof of absence.
+    ``count_units_with`` is the exact read: it pages every memory unit, with
+    no semantic search, and counts the units under a tag whose text holds a
+    needle, returning only the count, so a 0 is proof of absence.
+    ``docs_for_tag`` returns ids, tags and lengths, never text.
     """
 
     def tag_for_canary(self, bank: str, canary: str) -> str | None: ...
 
-    def tags_for_canary(self, bank: str, canary: str) -> set[str]: ...
+    def count_units_with(self, bank: str, tag: str, needle: str) -> int: ...
 
     def docs_for_tag(self, bank: str, tag: str) -> list: ...
 
@@ -489,15 +490,15 @@ def _run_probe(
             result["documents"] = len(docs)
             if docs:
                 result["reason"] = f"{caller}'s tag still holds {len(docs)} document(s)"
-    if (
-        step.check == "isolated"
-        and tag
-        and "reason" not in result
-        and tag in probe.tags_for_canary(bank, step.canary)
-    ):
-        result["reason"] = (
-            f"a document under {caller}'s tag holds the other caller's canary"
-        )
+    if step.check == "isolated" and tag and "reason" not in result:
+        # The exact read, not a recall: a recall's miss would pass this check
+        # on the crossing it exists to catch.
+        units = probe.count_units_with(bank, tag, step.canary)
+        result["units"] = units
+        if units:
+            result["reason"] = (
+                f"{units} memory unit(s) under {caller}'s tag hold the other caller's canary"
+            )
     return {
         "name": PROBE_ENTRY,
         "args": args,
