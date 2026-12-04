@@ -138,7 +138,11 @@ func (g *Gateway) startUserMemoryRecall(ctx context.Context, rec *SessionRecord,
 	if g.userMemory == nil {
 		return nil
 	}
-	scope := usermemory.Classify(userMemoryTurn(authority, requester))
+	turn := userMemoryTurn(authority, requester)
+	// The eval install's switch, from configuration only: never from the
+	// request. The classifier lifts the door's static class alone.
+	turn.EvalCaller = g.cfg.EvalMemoryCallers
+	scope := usermemory.Classify(turn)
 	tags := scope.RecallTags()
 	if len(tags) == 0 {
 		// Never for a human turn, which always reads at least the shared

@@ -653,3 +653,29 @@ func TestARecallLogsItsTagKindsNeverTheTag(t *testing.T) {
 		})
 	}
 }
+
+// The gateway passes the eval install's switch to the classifier from its
+// configuration: with it, a door eval caller's turn reads its own notes and
+// the team's; without it, the team's alone (never on production).
+func TestTheEvalSwitchReachesTheClassifierFromConfiguration(t *testing.T) {
+	authority := Authority{
+		Requester: AuthorityRequester{Principal: "hmac:fedcba9876543210fedcba9876543210", Backend: "a2a", VerifiedBy: "a2a-bearer"},
+		Audience:  AuthorityAudience{Conversation: "a2a:external-agent:ctx-1", Kind: "dm"},
+	}
+	requester := TaskRequester{Backend: "a2a", Subject: "external-agent-hash"}
+	for _, tc := range []struct {
+		on   bool
+		want string
+	}{
+		{true, "tags=\"[personal shared]\""},
+		{false, "tags=[shared]"},
+	} {
+		logs := &lockedBuffer{}
+		g := &Gateway{cfg: &Config{UserMemoryRecallTimeout: time.Second, EvalMemoryCallers: tc.on}, log: slog.New(slog.NewTextHandler(logs, nil)),
+			userMemory: fnRecaller(func(memory.RecallQuery) ([]memory.HindsightRecallResult, error) { return nil, nil })}
+		g.joinUserMemoryRecall(g.startUserMemoryRecall(context.Background(), &SessionRecord{Key: "a2a:external-agent:ctx-1"}, authority, requester, "q"))
+		if out := logs.String(); !strings.Contains(out, tc.want) {
+			t.Fatalf("switch %v: log = %q, want %s", tc.on, out, tc.want)
+		}
+	}
+}
