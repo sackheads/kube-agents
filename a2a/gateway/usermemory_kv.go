@@ -68,12 +68,6 @@ var (
 	errUserMemoryFull = errors.New("user memory note is full")
 	// errUserMemoryEntryTooLong refuses an entry over kvUserMemoryEntryCap.
 	errUserMemoryEntryTooLong = errors.New("user memory entry is over the per-entry cap")
-	// errUserMemoryNoPerson refuses a personal read or write for a scope
-	// with no person.
-	errUserMemoryNoPerson = errors.New("user memory scope has no person")
-	// errUserMemoryNoScope refuses a write for a scope that may read no
-	// memory at all (a wake, a profile child).
-	errUserMemoryNoScope = errors.New("user memory scope may not write")
 	// errUserMemoryUnknownID refuses a forget naming an id the person's note
 	// doesn't hold.
 	errUserMemoryUnknownID = errors.New("user memory id not in this person's note")
@@ -216,9 +210,6 @@ func (s kvUserMemory) Recall(ctx context.Context, scope usermemory.Scope, _ stri
 // is all or nothing: one entry that won't fit refuses the note's whole
 // write.
 func (s kvUserMemory) Retain(ctx context.Context, scope usermemory.Scope, items []usermemory.RetainItem) error {
-	if len(scope.RecallTags()) == 0 {
-		return errUserMemoryNoScope
-	}
 	var personal, shared []kvUserMemoryEntry
 	seen := map[string]int{}
 	now := time.Now().UTC()
@@ -243,10 +234,12 @@ func (s kvUserMemory) Retain(ctx context.Context, scope usermemory.Scope, items 
 			personal = append(personal, e)
 		}
 	}
+	// Refuse before writing anything, so a call that mixes a permitted and a
+	// refused item changes neither note.
+	if (len(personal) > 0 && !scope.Personal()) || (len(shared) > 0 && !scope.MayWriteShared()) {
+		return usermemory.ErrNotPermitted
+	}
 	if len(personal) > 0 {
-		if !scope.Personal() {
-			return errUserMemoryNoPerson
-		}
 		if err := s.update(ctx, kvUserMemoryKey(scope.UserTag), kvUserMemoryMerge(personal)); err != nil {
 			return err
 		}
@@ -300,38 +293,62 @@ func kvUserMemoryMerge(add []kvUserMemoryEntry) func(*kvUserMemoryNote) (bool, e
 	}
 }
 
-// List returns every entry in the person's note.
-func (s kvUserMemory) List(ctx context.Context, scope usermemory.Scope) ([]usermemory.Note, error) {
-	if !scope.Personal() {
-		return nil, errUserMemoryNoPerson
+// List returns every entry in target's note: the person's needs a person,
+// and the team's only a scope that recalls it, since listing is a read.
+func (s kvUserMemory) List(ctx context.Context, scope usermemory.Scope, target usermemory.Target) ([]usermemory.Note, error) {
+	key, shared, ok := kvUserMemoryTarget(scope, target, false)
+	if !ok {
+		return nil, usermemory.ErrNotPermitted
 	}
 	kv, err := s.kv(ctx)
 	if err != nil {
 		return nil, err
 	}
-	note, _, err := s.read(ctx, kv, kvUserMemoryKey(scope.UserTag))
+	note, _, err := s.read(ctx, kv, key)
 	if err != nil {
 		return nil, err
 	}
 	notes := make([]usermemory.Note, 0, len(note.Entries))
 	for _, e := range note.Entries {
-		notes = append(notes, usermemory.Note{ID: e.ID, Saved: e.Saved, Text: e.Text})
+		notes = append(notes, usermemory.Note{ID: e.ID, Shared: shared, Saved: e.Saved, Text: e.Text})
 	}
 	return notes, nil
 }
 
-// Forget removes the entries with these ids from the person's note. The
-// note is the person's own key, so an id from anyone else's can't match;
-// any id the note doesn't hold refuses the whole forget, with nothing
-// removed.
-func (s kvUserMemory) Forget(ctx context.Context, scope usermemory.Scope, ids []string) error {
-	if !scope.Personal() {
-		return errUserMemoryNoPerson
+// kvUserMemoryTarget is target's note key for scope, whether it's the
+// team's, and whether scope may reach it: to read (write false) the person's
+// note needs a person and the team's a scope that recalls it; to change it
+// the team's needs MayWriteShared.
+func kvUserMemoryTarget(scope usermemory.Scope, target usermemory.Target, write bool) (key string, shared, ok bool) {
+	switch target {
+	case usermemory.TargetPersonal:
+		return kvUserMemoryKey(scope.UserTag), false, scope.Personal()
+	case usermemory.TargetShared:
+		if write {
+			return kvUserMemorySharedKey, true, scope.MayWriteShared()
+		}
+		for _, tag := range scope.RecallTags() {
+			if tag == usermemory.SharedTag {
+				return kvUserMemorySharedKey, true, true
+			}
+		}
+		return kvUserMemorySharedKey, true, false
+	}
+	return "", false, false
+}
+
+// Forget removes the entries with these ids from target's note. A person's
+// note is their own key, so an id from anyone else's can't match; any id
+// the note doesn't hold refuses the whole forget, with nothing removed.
+func (s kvUserMemory) Forget(ctx context.Context, scope usermemory.Scope, target usermemory.Target, ids []string) error {
+	key, _, ok := kvUserMemoryTarget(scope, target, true)
+	if !ok {
+		return usermemory.ErrNotPermitted
 	}
 	if len(ids) == 0 {
 		return nil
 	}
-	return s.update(ctx, kvUserMemoryKey(scope.UserTag), func(note *kvUserMemoryNote) (bool, error) {
+	return s.update(ctx, key, func(note *kvUserMemoryNote) (bool, error) {
 		drop := map[string]bool{}
 		for _, id := range ids {
 			drop[id] = true
@@ -352,10 +369,11 @@ func (s kvUserMemory) Forget(ctx context.Context, scope usermemory.Scope, ids []
 	})
 }
 
-// ForgetAll removes the person's whole note.
+// ForgetAll removes the person's whole note. The team's note has no such
+// form: its entries go one id at a time.
 func (s kvUserMemory) ForgetAll(ctx context.Context, scope usermemory.Scope) error {
 	if !scope.Personal() {
-		return errUserMemoryNoPerson
+		return usermemory.ErrNotPermitted
 	}
 	return s.update(ctx, kvUserMemoryKey(scope.UserTag), func(note *kvUserMemoryNote) (bool, error) {
 		note.Entries = nil

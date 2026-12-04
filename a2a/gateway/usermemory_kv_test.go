@@ -37,8 +37,10 @@ func personScope(id string) usermemory.Scope {
 }
 
 var (
-	groupScope = usermemory.Scope{State: usermemory.StateSharedSpace, Reason: usermemory.ReasonGroup}
-	wakeScope  = usermemory.Scope{State: usermemory.StateWake, Reason: usermemory.ReasonNoPerson}
+	groupScope      = usermemory.Scope{State: usermemory.StateSharedSpace, Reason: usermemory.ReasonGroup}
+	wakeScope       = usermemory.Scope{State: usermemory.StateWake, Reason: usermemory.ReasonNoPerson}
+	sharedCredScope = usermemory.Scope{State: usermemory.StateUnattributable, Reason: usermemory.ReasonSharedCredential}
+	scheduleScope   = usermemory.Scope{State: usermemory.StateUnattended, Reason: usermemory.ReasonNoPerson}
 )
 
 func explicit(ref, text string) usermemory.RetainItem {
@@ -62,7 +64,7 @@ func TestTheKVStoreAnswersEmptyBeforeAnyWrite(t *testing.T) {
 	if notes, err := s.Recall(ctx, personScope("alice@corp.example"), "anything", 600); err != nil || notes != nil {
 		t.Errorf("Recall on an empty store = %v, %v; want nil, nil", notes, err)
 	}
-	if notes, err := s.List(ctx, personScope("alice@corp.example")); err != nil || len(notes) != 0 {
+	if notes, err := s.List(ctx, personScope("alice@corp.example"), usermemory.TargetPersonal); err != nil || len(notes) != 0 {
 		t.Errorf("List on an empty store = %v, %v; want none", notes, err)
 	}
 	if err := s.ForgetAll(ctx, personScope("alice@corp.example")); err != nil {
@@ -131,7 +133,7 @@ func TestTheKVStoreKeepsWhatWasAskedOnceAndCleaned(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	notes, err := s.List(ctx, alice)
+	notes, err := s.List(ctx, alice, usermemory.TargetPersonal)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +158,7 @@ func TestTheKVStoreRingsTheGatewaysFacts(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	notes, err := s.List(ctx, alice)
+	notes, err := s.List(ctx, alice, usermemory.TargetPersonal)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +201,7 @@ func TestTheKVStoreRefusesWhatWontFitRatherThanEvicting(t *testing.T) {
 	if !errors.Is(err, errUserMemoryFull) {
 		t.Fatalf("filling the note: %v after %d entries, want errUserMemoryFull", err, n)
 	}
-	notes, _ := s.List(ctx, alice)
+	notes, _ := s.List(ctx, alice, usermemory.TargetPersonal)
 	if len(notes) != n {
 		t.Errorf("note holds %d entries after a refused write, want the %d that fit", len(notes), n)
 	}
@@ -213,14 +215,31 @@ func TestTheKVStoreRefusesWritesTheScopeCantMake(t *testing.T) {
 	t.Parallel()
 	s, kv := startKVUserMemory(t)
 	ctx := context.Background()
-	if err := s.Retain(ctx, groupScope, []usermemory.RetainItem{explicit("t1", "personal fact in a group")}); !errors.Is(err, errUserMemoryNoPerson) {
-		t.Errorf("a personal write from a group: %v, want errUserMemoryNoPerson", err)
+	refused := map[string]struct {
+		scope usermemory.Scope
+		items []usermemory.RetainItem
+	}{
+		"a personal write from a group":           {groupScope, []usermemory.RetainItem{explicit("t1", "personal fact in a group")}},
+		"a shared write from a wake":              {wakeScope, []usermemory.RetainItem{{Kind: usermemory.WriterExplicit, Shared: true, Text: "from a wake"}}},
+		"a shared write from a shared credential": {sharedCredScope, []usermemory.RetainItem{{Kind: usermemory.WriterExplicit, Shared: true, Text: "fill the team note"}}},
+		"a shared write from a schedule":          {scheduleScope, []usermemory.RetainItem{{Kind: usermemory.WriterExplicit, Shared: true, Text: "from a schedule"}}},
+		"a mixed call with one refused item": {groupScope, []usermemory.RetainItem{
+			{Kind: usermemory.WriterExplicit, Shared: true, Text: "allowed shared"}, explicit("t2", "refused personal"),
+		}},
 	}
-	if err := s.Retain(ctx, wakeScope, []usermemory.RetainItem{{Kind: usermemory.WriterExplicit, Shared: true, Text: "from a wake"}}); !errors.Is(err, errUserMemoryNoScope) {
-		t.Errorf("a write from a wake: %v, want errUserMemoryNoScope", err)
+	for name, tc := range refused {
+		if err := s.Retain(ctx, tc.scope, tc.items); !errors.Is(err, usermemory.ErrNotPermitted) {
+			t.Errorf("%s: %v, want ErrNotPermitted", name, err)
+		}
 	}
-	if _, err := s.List(ctx, groupScope); !errors.Is(err, errUserMemoryNoPerson) {
-		t.Errorf("List from a group: %v, want errUserMemoryNoPerson", err)
+	if _, err := s.List(ctx, groupScope, usermemory.TargetPersonal); !errors.Is(err, usermemory.ErrNotPermitted) {
+		t.Errorf("a personal List from a group: %v, want ErrNotPermitted", err)
+	}
+	if err := s.Forget(ctx, sharedCredScope, usermemory.TargetShared, []string{"x"}); !errors.Is(err, usermemory.ErrNotPermitted) {
+		t.Errorf("a shared Forget from a shared credential: %v, want ErrNotPermitted", err)
+	}
+	if _, err := s.List(ctx, sharedCredScope, usermemory.TargetShared); err != nil {
+		t.Errorf("a shared List from a shared credential (a read): %v", err)
 	}
 	keys, err := kv.Keys(ctx)
 	if err != nil && !errors.Is(err, jetstream.ErrNoKeysFound) {
@@ -245,31 +264,52 @@ func TestTheKVStoreForgetsOnlyThePersonsOwn(t *testing.T) {
 	if err := s.Retain(ctx, bob, []usermemory.RetainItem{explicit("t9", "bob's")}); err != nil {
 		t.Fatal(err)
 	}
-	aliceNotes, _ := s.List(ctx, alice)
-	bobNotes, _ := s.List(ctx, bob)
-	if err := s.Forget(ctx, alice, []string{aliceNotes[0].ID, bobNotes[0].ID}); !errors.Is(err, errUserMemoryUnknownID) {
+	aliceNotes, _ := s.List(ctx, alice, usermemory.TargetPersonal)
+	bobNotes, _ := s.List(ctx, bob, usermemory.TargetPersonal)
+	if err := s.Forget(ctx, alice, usermemory.TargetPersonal, []string{aliceNotes[0].ID, bobNotes[0].ID}); !errors.Is(err, errUserMemoryUnknownID) {
 		t.Errorf("forgetting another person's id: %v, want errUserMemoryUnknownID", err)
 	}
-	if after, _ := s.List(ctx, alice); len(after) != 2 {
+	if after, _ := s.List(ctx, alice, usermemory.TargetPersonal); len(after) != 2 {
 		t.Errorf("a refused forget removed entries: %v", noteTexts(after))
 	}
-	if err := s.Forget(ctx, alice, []string{aliceNotes[0].ID}); err != nil {
+	if err := s.Forget(ctx, alice, usermemory.TargetPersonal, []string{aliceNotes[0].ID}); err != nil {
 		t.Fatal(err)
 	}
-	if after, _ := s.List(ctx, alice); len(after) != 1 || after[0].Text != "two" {
+	if after, _ := s.List(ctx, alice, usermemory.TargetPersonal); len(after) != 1 || after[0].Text != "two" {
 		t.Errorf("after forgetting one: %v", noteTexts(after))
 	}
-	if err := s.Forget(ctx, alice, nil); err != nil {
+	if err := s.Forget(ctx, alice, usermemory.TargetPersonal, nil); err != nil {
 		t.Errorf("an empty forget: %v", err)
 	}
 	if err := s.ForgetAll(ctx, alice); err != nil {
 		t.Fatal(err)
 	}
-	if after, _ := s.List(ctx, alice); len(after) != 0 {
+	if after, _ := s.List(ctx, alice, usermemory.TargetPersonal); len(after) != 0 {
 		t.Errorf("after ForgetAll: %v", noteTexts(after))
 	}
-	if after, _ := s.List(ctx, bob); len(after) != 1 {
+	if after, _ := s.List(ctx, bob, usermemory.TargetPersonal); len(after) != 1 {
 		t.Error("ForgetAll reached another person's note")
+	}
+}
+
+// The team's note is edited one id at a time by a scope that may write it,
+// and listed by any scope that recalls it.
+func TestTheKVStoreEditsTheTeamNoteOneIDAtATime(t *testing.T) {
+	t.Parallel()
+	s, _ := startKVUserMemory(t)
+	ctx := context.Background()
+	if err := s.Retain(ctx, groupScope, []usermemory.RetainItem{{Kind: usermemory.WriterExplicit, Ref: "t1", Shared: true, Text: "team fact one"}, {Kind: usermemory.WriterExplicit, Ref: "t2", Shared: true, Text: "team fact two"}}); err != nil {
+		t.Fatal(err)
+	}
+	notes, err := s.List(ctx, sharedCredScope, usermemory.TargetShared)
+	if err != nil || len(notes) != 2 || !notes[0].Shared {
+		t.Fatalf("shared List = %v, %v; want both team notes, marked shared", noteTexts(notes), err)
+	}
+	if err := s.Forget(ctx, personScope("alice@corp.example"), usermemory.TargetShared, []string{notes[0].ID}); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := s.List(ctx, groupScope, usermemory.TargetShared); len(after) != 1 || after[0].Text != "team fact two" {
+		t.Errorf("team note after one forget: %v", noteTexts(after))
 	}
 }
 
@@ -297,7 +337,7 @@ func TestTheKVStoreSettlesConcurrentWriters(t *testing.T) {
 			t.Errorf("a concurrent write failed: %v", err)
 		}
 	}
-	if notes, _ := s.List(ctx, alice); len(notes) != writers {
+	if notes, _ := s.List(ctx, alice, usermemory.TargetPersonal); len(notes) != writers {
 		t.Errorf("note holds %d entries after %d concurrent writes: %v", len(notes), writers, noteTexts(notes))
 	}
 }
