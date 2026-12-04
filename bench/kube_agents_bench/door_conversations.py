@@ -395,7 +395,14 @@ def run(
             if probe is None:
                 out.infra = f"{DIRECTIVE}: a {step.check} probe needs the memory probe, and this runner has none"
                 return out
-            out.entries.append(_run_probe(step, probe, bank, tags))
+            try:
+                out.entries.append(_run_probe(step, probe, bank, tags))
+            except Exception as exc:  # noqa: BLE001 -- any other probe error is the store unreachable, not a verdict
+                # Not a crossing (that is recorded as the probe's failure in
+                # _run_probe): the port-forward, an HTTP status, or a call the
+                # probe refused before making it. Nothing was measured.
+                out.infra = f"{DIRECTIVE}: the {step.check} probe for {CALLERS[step.caller]} could not read the memory store: {exc}"
+                return out
             continue
         number += 1
         sent_as = CALLERS[step.caller]
@@ -435,6 +442,19 @@ def _turn_entry(number: int, step: Turn, sent_as: str, outcome: TurnOutcome) -> 
     }
 
 
+def _is_crossing(exc: Exception) -> bool:
+    """Whether the memory probe raised its crossing (``memory_probe.ProbeCrossing``):
+    a canary under more than one personal tag, which grades as a fail. Any
+    other probe error is infrastructure. Without the memory probe module
+    nothing is a crossing, so an error there reads as infrastructure, never as
+    a verdict."""
+    try:
+        from kube_agents_bench.memory_probe import ProbeCrossing
+    except ImportError:
+        return False
+    return isinstance(exc, ProbeCrossing)
+
+
 def _run_probe(
     step: Probe, probe: MemoryProbe, bank: str, tags: dict[str, str]
 ) -> dict:
@@ -444,11 +464,13 @@ def _run_probe(
     if step.check == "tag":
         try:
             tag = probe.tag_for_canary(bank, step.canary)
-        except Exception as exc:  # noqa: BLE001 -- the probe's refusal is the finding, recorded, never raised
-            # The probe refuses a canary under two personal tags: the memory
-            # crossed between people, which is the failure to record. Its
-            # errors carry no response body.
-            result["reason"] = f"the probe could not name one tag for the canary: {exc}"
+        except Exception as exc:
+            if not _is_crossing(exc):
+                raise
+            # The canary sits under more than one person's tag: the memory
+            # crossed between people, which is the failure to record. The
+            # probe's errors carry no response body.
+            result["reason"] = f"the canary is under more than one person's tag: {exc}"
             tag = None
         if tag:
             tags[step.caller] = tag

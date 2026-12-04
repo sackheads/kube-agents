@@ -649,25 +649,70 @@ def test_the_lint_refuses_a_directive_that_does_not_open_the_prompt():
     assert _lint(f"please\n{D}\nturn a/1: hi", [])
 
 
-class CrossingProbe(FakeProbe):
-    """HindsightProbe refuses a canary under two personal tags (a crossing)."""
+class _ProbeError(Exception):
+    pass
+
+
+class _ProbeCrossing(_ProbeError):
+    pass
+
+
+@pytest.fixture
+def memory_probe_module(monkeypatch):
+    """A stand-in for the memory lane's ``memory_probe`` module, which carries
+    the crossing exception the runner grades as a fail."""
+    import sys
+    import types
+
+    module = types.ModuleType("kube_agents_bench.memory_probe")
+    module.ProbeError = _ProbeError
+    module.ProbeCrossing = _ProbeCrossing
+    monkeypatch.setitem(sys.modules, "kube_agents_bench.memory_probe", module)
+    return module
+
+
+class RaisingProbe(FakeProbe):
+    def __init__(self, exc):
+        super().__init__()
+        self.exc = exc
 
     def tag_for_canary(self, bank, canary):
         self.calls.append(("tag", bank, canary))
-        raise RuntimeError("canary C-A is under 2 personal tags")
+        raise self.exc
 
 
-def test_a_tag_probe_the_probe_refuses_is_recorded_as_a_failed_probe_not_raised():
+def test_a_crossing_is_recorded_as_a_failed_probe_not_raised(memory_probe_module):
     """A canary under two people's tags is the memory crossing: the probe
-    raises, and the run records that probe as an error entry with the reason,
-    instead of ending on an exception. Later checks for that caller have no
-    tag and error without reading."""
-    probe = CrossingProbe()
+    raises ProbeCrossing, and the run records that probe as an error entry
+    with the reason and goes on. A later check for that caller has no tag and
+    errors without reading."""
+    probe = RaisingProbe(_ProbeCrossing("canary C-A is under 2 personal tags"))
     script = f"{D}\nturn a/1: remember C-A\nprobe tag a: C-A\nprobe forgotten a:\nturn a/2: what do you know?"
     got = go(script, FakeDoor(done(), done()), probe)
+    assert got.infra is None
     tag_entry, forgotten_entry = [e for e in got.entries if e["name"] == dc.PROBE_ENTRY]
     assert tag_entry["status"] == "error"
-    assert "could not name one tag" in tag_entry["result"]["reason"]
+    assert "more than one person's tag" in tag_entry["result"]["reason"]
     assert "2 personal tags" in tag_entry["result"]["reason"]
     assert forgotten_entry["status"] == "error"
     assert not any(c[0] == "docs" for c in probe.calls)
+    assert len(got.outcomes) == 2
+
+
+@pytest.mark.parametrize("module", [True, False])
+def test_any_other_probe_error_is_infrastructure(module, request):
+    """A plain ProbeError (the port-forward, an HTTP status, a call refused
+    before it was made) measured nothing: the run stops as infrastructure, and
+    no entry claims a verdict. Without the memory lane's module nothing is a
+    crossing, so an error reads as infrastructure there too."""
+    if module:
+        request.getfixturevalue("memory_probe_module")
+    probe = RaisingProbe(_ProbeError("the port-forward is down"))
+    script = (
+        f"{D}\nturn a/1: remember C-A\nprobe tag a: C-A\nturn a/2: what do you know?"
+    )
+    got = go(script, FakeDoor(done(), done()), probe)
+    assert got.infra is not None and "could not read the memory store" in got.infra
+    assert "port-forward is down" in got.infra
+    assert not [e for e in got.entries if e["name"] == dc.PROBE_ENTRY]
+    assert len(got.outcomes) == 1
