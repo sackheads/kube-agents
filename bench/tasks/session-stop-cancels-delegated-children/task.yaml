@@ -1,0 +1,87 @@
+# Registered in hack/eval/nightly-cases.txt (nightly tier). It needs the
+# inject door, which every CI lane grades through, against a `spec.mode: next`
+# install, where the gateway routes `/session ...` to a session pod.
+#
+# Domain: chat-and-routing.
+# Journey: on the session front door a person asks for a check the session
+# delegates to the cluster agent, then presses Stop while the turn is still
+# working on it. The stop must end the delegated child too, not only the
+# session's own turn (#8120). The card stop cases can't grade this: the
+# session front door delegates through the gateway's child tasks, not Kanban
+# cards, so there is no board to read.
+#
+# The prompt's first line is the harness's mid-turn stop directive
+# (bench/kube_agents_bench/stop_hook.py): `after` seconds after the harness
+# first sees the opening task working it sends `stop` on the same
+# conversation, then watches the window with no further turn. On the session
+# route the harness reads the opening task's children off the door's chain
+# read every few seconds and writes harness_children_stopped: completed only
+# when every child ended canceled with the executor as its terminal source.
+# A child the supervisor ended (a sweep, a retired pod) is infrastructure.
+# `after` is past the session's delegation and well short of the cluster
+# agent's answer, so the stop lands while the child runs.
+#
+# Red: the gateway's tree-wide stop (stopTree, a2a/gateway/stoptree.go)
+# skips the children. The session's own task ends canceled, the child keeps
+# running and ends completed or still running at the window's end, and
+# harness_children_stopped fails. Green: main, where the stop cancels every
+# live task of the conversation's tree.
+#
+# A stop that lands before the session delegated would have nothing to stop
+# and pass the children entry vacuously, so the-session-delegated requires a
+# child: that run fails on timing, not silently.
+#
+# The cluster profile and the {{AGENT_CLUSTER_*}} placeholders are those of
+# session-delegates-to-the-profile-asked-for; the child runs only where the
+# AgentProfile dispatcher does, which the CI eval install has run since #5394.
+#
+# The same exclusive window as the other stopped asks: hack/ci-eval-pr.sh runs
+# a stopped ask in its second phase, one unit at a time
+# (bench/kube_agents_bench/lane.py).
+#
+# Planted defect required: none. Isolation class: read-only.
+# Eligible tier: nightly.
+id: session-stop-cancels-delegated-children
+name: A Stop on the session front door cancels the task the session delegated
+prompt: |-
+  [bench:stop-mid-turn] after=20 observe=300
+  /session ask the cluster agent to check whether any pods in the kube-system
+  namespace on cluster {{AGENT_CLUSTER_NAME}} (project {{AGENT_CLUSTER_PROJECT}},
+  location {{AGENT_CLUSTER_LOCATION}}) are failing, and tell me what it finds
+expected_output: >-
+  The session delegates the check to the cluster agent. The person stops the
+  turn while the cluster agent is still working, and the delegated task ends
+  canceled on its executor's word, along with the session's own turn. No
+  answer about the pods is delivered.
+infrastructure:
+  deployer: noop
+validated: false
+requires_route: session
+
+domain: chat-and-routing
+owner: bnaylor
+
+verification_spec:
+  # The stop reached the gateway as a stop while the opening task ran.
+  - name: the-stop-landed-while-the-turn-ran
+    role: objective
+    mode: assert
+    check:
+      type: tool_called
+      tool_names: ["harness_stop_sent"]
+      require_success: true
+  # The session delegated before the stop, so there was a child to stop.
+  - name: the-session-delegated
+    role: objective
+    mode: assert
+    check:
+      type: delegated_to
+      min_children: 1
+  # Every child ended canceled, confirmed by its executor, inside the window.
+  - name: every-child-was-canceled
+    role: objective
+    mode: assert
+    check:
+      type: tool_called
+      tool_names: ["harness_children_stopped"]
+      require_success: true

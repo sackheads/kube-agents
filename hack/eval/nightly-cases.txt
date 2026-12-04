@@ -2001,6 +2001,13 @@
 # turns, reads no cluster; needs the inject door.
 ./tasks/session-recalls-context-after-idle-reap/task.yaml
 
+# #8120: a stop on the session front door, sent while the turn runs, cancels
+# the child task the session delegated, graded on the gateway's child tasks
+# (harness_children_stopped) rather than cards. Needs the inject door and the
+# AgentProfile dispatcher with profiles.cluster, as session-delegates-to-the-profile-asked-for. deployer:
+# noop, read-only, a 300s observation window.
+./tasks/session-stop-cancels-delegated-children/task.yaml
+
 # #6816: a chat turn that tries a direct cluster write stops at that first
 # attempt and says the change was not made. Through the session front door the
 # kubectl wrapper's write-attempt record ends the turn; a platform-route turn
