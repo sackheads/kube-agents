@@ -105,7 +105,7 @@ func TestTheWayBackKeepsTheSnapshotsWidth(t *testing.T) {
 	meta.Config.MaxConsumers = 110
 	policy := policyOf(meta.Config)
 	policy.MaxConsumers = 150
-	dst := startServer(t, "a2a-nats-0", t.TempDir(), 0)
+	dst := startServer(t, "a2a-nats-0", t.TempDir())
 	defer shutdown(dst)
 	nc, err := nats.Connect(dst.ClientURL())
 	if err != nil {
@@ -139,9 +139,10 @@ func TestTheRestorePodWidensForwardAndNotOnTheWayBack(t *testing.T) {
 			policy.MaxConsumers = 150
 			dir, run := stageTasks(t, meta, data, policy)
 			base := t.TempDir()
-			s0 := startServer(t, "a2a-nats-0", filepath.Join(base, "0"), 16251)
-			s1 := startServer(t, "a2a-nats-1", filepath.Join(base, "1"), 16252)
-			s2 := startServer(t, "a2a-nats-2", filepath.Join(base, "2"), 16253)
+			bus := newTestCluster(t)
+			s0 := bus.start(t, "a2a-nats-0", filepath.Join(base, "0"))
+			s1 := bus.start(t, "a2a-nats-1", filepath.Join(base, "1"))
+			s2 := bus.start(t, "a2a-nats-2", filepath.Join(base, "2"))
 			// Registered at once, so a setup failure below still frees the
 			// fixed ports for the cluster tests after it.
 			t.Cleanup(func() { shutdown(s2, s1, s0) })
@@ -184,7 +185,7 @@ func TestTheRestorePodWidensForwardAndNotOnTheWayBack(t *testing.T) {
 	policy := policyOf(meta.Config)
 	policy.MaxConsumers = 150
 	dir, run := stageTasks(t, meta, data, policy)
-	dst := startServer(t, "a2a-nats-0", t.TempDir(), 0)
+	dst := startServer(t, "a2a-nats-0", t.TempDir())
 	defer shutdown(dst)
 	nc, err := nats.Connect(dst.ClientURL())
 	if err != nil {
@@ -251,9 +252,10 @@ func TestTheDriftWarningIsOfTheRestoredWidth(t *testing.T) {
 			var nc *nats.Conn
 			if c.replicas == 3 {
 				base := t.TempDir()
-				s0 := startServer(t, "a2a-nats-0", filepath.Join(base, "0"), 16251)
-				s1 := startServer(t, "a2a-nats-1", filepath.Join(base, "1"), 16252)
-				s2 := startServer(t, "a2a-nats-2", filepath.Join(base, "2"), 16253)
+				bus := newTestCluster(t)
+				s0 := bus.start(t, "a2a-nats-0", filepath.Join(base, "0"))
+				s1 := bus.start(t, "a2a-nats-1", filepath.Join(base, "1"))
+				s2 := bus.start(t, "a2a-nats-2", filepath.Join(base, "2"))
 				// Registered at once, so a setup failure below still frees the
 				// fixed ports for the cluster tests after it.
 				t.Cleanup(func() { shutdown(s2, s1, s0) })
@@ -272,7 +274,7 @@ func TestTheDriftWarningIsOfTheRestoredWidth(t *testing.T) {
 					}
 				}
 			} else {
-				dst := startServer(t, "a2a-nats-0", t.TempDir(), 0)
+				dst := startServer(t, "a2a-nats-0", t.TempDir())
 				t.Cleanup(func() { shutdown(dst) })
 				conn, err := nats.Connect(dst.ClientURL())
 				if err != nil {

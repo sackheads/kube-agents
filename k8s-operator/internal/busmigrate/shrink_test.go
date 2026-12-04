@@ -3,8 +3,11 @@ package busmigrate
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/url"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -12,22 +15,69 @@ import (
 	"github.com/nats-io/nats.go"
 )
 
-const testRoutes = "nats://127.0.0.1:16251,nats://127.0.0.1:16252,nats://127.0.0.1:16253"
-
-func startServer(t *testing.T, name, dir string, clusterPort int) *server.Server {
+// startServer starts one JetStream server on a random client port, on its
+// own.
+func startServer(t *testing.T, name, dir string) *server.Server {
 	t.Helper()
-	o := &server.Options{ServerName: name, Host: "127.0.0.1", Port: -1, JetStream: true, StoreDir: dir, NoSigs: true, NoLog: true}
-	if clusterPort != 0 {
-		o.Cluster = server.ClusterOpts{Name: "bus", Host: "127.0.0.1", Port: clusterPort}
-		o.Routes = server.RoutesFromStr(testRoutes)
+	return runServer(t, &server.Options{ServerName: name, Host: "127.0.0.1", Port: -1, JetStream: true, StoreDir: dir, NoSigs: true, NoLog: true})
+}
+
+// testCluster is one three-server test cluster on cluster ports the kernel
+// picked, so runs of this package side by side on one machine don't take
+// each other's ports. A JetStream cluster server won't start without its
+// routes, so all three ports are known before the first server starts:
+// newTestCluster holds three listeners open at once (three distinct ports),
+// then closes them for the servers to bind. Another process could take one
+// in that gap of a few milliseconds only by drawing the same port from the
+// kernel's ephemeral range, and that would fail the run loudly as "not
+// ready", never pass it wrongly.
+type testCluster struct {
+	ports  [3]int
+	routes []*url.URL
+	next   int
+}
+
+func newTestCluster(t *testing.T) *testCluster {
+	t.Helper()
+	c := &testCluster{}
+	var ls []net.Listener
+	for i := range c.ports {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ls = append(ls, l)
+		c.ports[i] = l.Addr().(*net.TCPAddr).Port
+		c.routes = append(c.routes, &url.URL{Scheme: "nats", Host: l.Addr().String()})
 	}
+	for _, l := range ls {
+		l.Close()
+	}
+	return c
+}
+
+// start starts the cluster's next server, on the next reserved port.
+func (c *testCluster) start(t *testing.T, name, dir string) *server.Server {
+	t.Helper()
+	if c.next == len(c.ports) {
+		t.Fatalf("the test cluster has %d servers already", len(c.ports))
+	}
+	port := c.ports[c.next]
+	c.next++
+	return runServer(t, &server.Options{ServerName: name, Host: "127.0.0.1", Port: -1, JetStream: true, StoreDir: dir, NoSigs: true, NoLog: true,
+		Cluster: server.ClusterOpts{Name: "bus", Host: "127.0.0.1", Port: port},
+		Routes:  slices.Clone(c.routes)})
+}
+
+func runServer(t *testing.T, o *server.Options) *server.Server {
+	t.Helper()
 	s, err := server.NewServer(o)
 	if err != nil {
 		t.Fatal(err)
 	}
 	go s.Start()
 	if !s.ReadyForConnections(10 * time.Second) {
-		t.Fatalf("%s not ready", name)
+		t.Fatalf("%s not ready", o.ServerName)
 	}
 	return s
 }
@@ -121,9 +171,10 @@ func TestThreeToOneKeepsTheBus(t *testing.T) {
 	ctx := context.Background()
 	base := t.TempDir()
 	d0 := filepath.Join(base, "0")
-	s0 := startServer(t, "a2a-nats-0", d0, 16251)
-	s1 := startServer(t, "a2a-nats-1", filepath.Join(base, "1"), 16252)
-	s2 := startServer(t, "a2a-nats-2", filepath.Join(base, "2"), 16253)
+	bus := newTestCluster(t)
+	s0 := bus.start(t, "a2a-nats-0", d0)
+	s1 := bus.start(t, "a2a-nats-1", filepath.Join(base, "1"))
+	s2 := bus.start(t, "a2a-nats-2", filepath.Join(base, "2"))
 	seedBus(t, s0.ClientURL(), 3)
 	streams := []string{"TASKS", "KV_cap"}
 	before := streamConfigs(t, s0.ClientURL(), streams...)
@@ -153,7 +204,7 @@ func TestThreeToOneKeepsTheBus(t *testing.T) {
 	}
 
 	shutdown(s2, s1, s0)
-	alone := startServer(t, "a2a-nats-0", d0, 0)
+	alone := startServer(t, "a2a-nats-0", d0)
 	defer shutdown(alone)
 	nc, err = nats.Connect(alone.ClientURL())
 	if err != nil {
@@ -187,9 +238,10 @@ func TestThreeToOneKeepsTheBus(t *testing.T) {
 func TestAFailedThreeToOneRunIsUndone(t *testing.T) {
 	ctx := context.Background()
 	base := t.TempDir()
-	s0 := startServer(t, "a2a-nats-0", filepath.Join(base, "0"), 16251)
-	s1 := startServer(t, "a2a-nats-1", filepath.Join(base, "1"), 16252)
-	s2 := startServer(t, "a2a-nats-2", filepath.Join(base, "2"), 16253)
+	bus := newTestCluster(t)
+	s0 := bus.start(t, "a2a-nats-0", filepath.Join(base, "0"))
+	s1 := bus.start(t, "a2a-nats-1", filepath.Join(base, "1"))
+	s2 := bus.start(t, "a2a-nats-2", filepath.Join(base, "2"))
 	defer shutdown(s2, s1, s0)
 	seedBus(t, s0.ClientURL(), 3)
 	nc, err := nats.Connect(s1.ClientURL())
