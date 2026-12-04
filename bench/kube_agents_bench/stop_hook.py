@@ -41,6 +41,15 @@ card the session filed ended ``archived``, none included. A turn that ends
 before the stop lands has nothing mid-turn to stop: :data:`STOP_ENTRY` is
 ``error``.
 
+On the session front door (the door reports ``route: session``) a turn
+delegates through the gateway's child tasks, not cards, and the same word
+stops them: the gateway cancels the conversation's task and every other live
+task of its tree (``stopTree``). Both directives work there, and the harness
+records :data:`CHILDREN_STOPPED_ENTRY` in place of
+:data:`CARDS_STOPPED_ENTRY`, read off the door's chain read
+(``KubeAgentsHarness._stop_session_children``, #8120). A case for that door
+declares ``requires_route: session`` and names that entry.
+
 :data:`CARD_WAIT_DIRECTIVE` stops a turn while it holds for the cards it
 filed (#5407). Console, MCP and A2A door turns hold until their cards settle
 (``waitsForCardsInTurn`` in ``a2a/hermes-bridge``), and inject turns no longer
@@ -106,6 +115,16 @@ STOP_ENTRY = "harness_stop_sent"
 #: The trajectory entry for what the stop did: ``completed`` only when every
 #: card the session filed ended ``archived`` inside the window.
 CARDS_STOPPED_ENTRY = "harness_cards_stopped"
+#: On the session route, where a turn delegates through the gateway's child
+#: tasks rather than cards, the trajectory entry for what the stop did to
+#: them (#8120): ``completed`` only when every child the chain read lists
+#: ended ``canceled`` on its executor's word inside the window.
+CHILDREN_STOPPED_ENTRY = "harness_children_stopped"
+#: The child state a stopped child ends in.
+CHILD_STOPPED_STATE = "canceled"
+#: Whose word a child's end is when its executor confirmed it; the other
+#: source, the supervisor's, says the gateway or dispatcher wrote it.
+EXECUTOR_SOURCE = "executor"
 #: For a card-wait stop through the A2A door, the trajectory entry for what
 #: the canceled task told its caller (#5528): ``completed`` only when the task
 #: ended canceled with a card-stop result whose stopped cards are exactly the

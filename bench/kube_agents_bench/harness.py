@@ -6568,6 +6568,16 @@ class KubeAgentsHarness(AgentHarness):
                 return sent, detail
 
             send = _send_stop if stop.mid_turn_after is None else _sent_mid_turn
+            if exchange.fold.route == inject.ROUTE_SESSION:
+                # No cards on the session route: the stop is watched on the
+                # gateway's child tasks instead (#8120).
+                try:
+                    self._stop_session_children(
+                        result, task, exchange.task_id, stop, send_stop=send, poll_interval=poll_interval
+                    )
+                except _TransportError as exc:
+                    return _infra_failure(str(exc))
+                return result
             context_id = exchange.probe.context_id if exchange.probe else ""
             try:
                 self._stop_after_first_card(
@@ -6839,6 +6849,157 @@ class KubeAgentsHarness(AgentHarness):
             when = f"{stop.observe_seconds:.0f}s after the stop" if sent else "when the stop did not go"
             result.errors.append(
                 f"{stop_hook.STOP_ENTRY}: card(s) {', '.join(still)} were not terminal {when}; archived now"
+            )
+
+    def _stop_session_children(
+        self,
+        result: AgentResult,
+        task: inject.InjectTask,
+        root_task_id: str,
+        stop: stop_hook.Stop,
+        *,
+        send_stop: Callable[[], tuple[bool, str]],
+        poll_interval: float,
+    ) -> None:
+        """Stop a session-routed turn, then watch its child tasks end (#8120).
+
+        :meth:`_stop_after_first_card`'s twin for the session front door,
+        where a turn delegates through the gateway's child tasks, not Kanban
+        cards, so there is no board to read. The gateway's stop is the same
+        word: it cancels the conversation's task and then every other live
+        task of its tree (``stopTree``). What the stop did is read off the
+        door's chain read of the opening task
+        (:meth:`inject.InjectTask.read_children`), which lists each child
+        with the state its own stream holds and whose word its end is.
+
+        A stop the gateway took is watched for up to the observation window,
+        reading every few seconds, and ends early once every listed child is
+        final: a final child cannot run again, and the opening task, already
+        ended, mints no more. A stop that did not go is read once. The
+        verdict is the last read. :data:`stop_hook.CHILDREN_STOPPED_ENTRY`
+        completes only when every child ended ``canceled`` on its executor's
+        word. A child the supervisor ended, canceled or not, is
+        infrastructure: the executor never confirmed the stop, so the run
+        cannot say whether it would have, and an evicted or swept child is
+        not the agent's miss. So is a child whose stream the door could not
+        read, a door that lists no children, and a read that failed
+        :data:`_MAX_TRANSPORT_FAILURES` times running. A child still running
+        at the window's end is the miss the case exists for, and it is
+        canceled by id so it holds no slot into the next unit.
+        """
+        entry: dict[str, Any] = {"name": stop_hook.STOP_ENTRY, "args": {"task": root_task_id}}
+        result.trajectory.append(entry)
+
+        # 1. The stop.
+        unreachable: _TransportError | None = None
+        try:
+            sent, detail = send_stop()
+        except _TransportError as exc:
+            sent, detail, unreachable = False, str(exc), exc
+        entry.update(status="completed" if sent else "error", result=detail)
+
+        # 2. The reads. Each is retried, as the card read is.
+        def _read() -> tuple[inject.ProbeChild, ...] | None | str:
+            """The children, ``None`` for a door that lists none, or why every attempt failed."""
+            why = ""
+            for attempt in range(1, _MAX_TRANSPORT_FAILURES + 1):
+                try:
+                    return task.read_children(root_task_id, inject.SUBMIT_TIMEOUT_SECONDS)
+                except inject.InjectUnavailable as exc:
+                    why = str(exc)
+                    _log.warning("session children read failed (%d/%d): %s", attempt, _MAX_TRANSPORT_FAILURES, exc)
+                if attempt < _MAX_TRANSPORT_FAILURES:
+                    time.sleep(max(0.0, poll_interval))
+            return why or "no read was made"
+
+        seen: tuple[inject.ProbeChild, ...] | None | str
+        if sent:
+            deadline = time.monotonic() + stop.observe_seconds
+            while True:
+                seen = _read()
+                if isinstance(seen, tuple) and all(c.final for c in seen):
+                    break
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                time.sleep(min(left, max(poll_interval, 1.0)))
+        else:
+            seen = _read()
+
+        children = seen if isinstance(seen, tuple) else ()
+        entry["args"]["children"] = [c.task_id for c in children]
+        states = {c.task_id: {"state": c.state, "source": c.terminal_source} for c in children}
+        result.metadata["stop_child_states"] = states
+        # 3. A child still live is canceled by id, best effort, whatever the
+        # verdict: the stop did not reach it, and it would hold a worker.
+        still = [c.task_id for c in children if not c.final]
+        for child_id in still:
+            task.cancel(child_id, settle=0)
+
+        if unreachable is not None:
+            # The door, not the agent: infrastructure, never graded.
+            raise unreachable
+        if isinstance(seen, str):
+            raise _TransportError(
+                f"{stop_hook.CHILDREN_STOPPED_ENTRY}: the chain read of {root_task_id} failed "
+                f"{_MAX_TRANSPORT_FAILURES} times running ({seen}); stop sent: {sent} ({detail})"
+            )
+        if seen is None:
+            raise _TransportError(
+                f"{stop_hook.CHILDREN_STOPPED_ENTRY}: the door lists no children for {root_task_id} "
+                f"(a door older than the children read, or a read that did not cover the task); stop sent: {sent}"
+            )
+        unread = [c.task_id for c in children if c.unread]
+        if unread:
+            raise _TransportError(
+                f"{stop_hook.CHILDREN_STOPPED_ENTRY}: the door could not read the stream of child(ren) {', '.join(unread)}"
+            )
+        supervised = [c.task_id for c in children if c.final and c.terminal_source != stop_hook.EXECUTOR_SOURCE]
+        if supervised:
+            raise _TransportError(
+                f"{stop_hook.CHILDREN_STOPPED_ENTRY}: child(ren) "
+                + ", ".join(f"{t} ({states[t]['state']}, {states[t]['source'] or 'no source'})" for t in supervised)
+                + " ended on the supervisor's word, not the executor's, so the run cannot say the stop reached them"
+            )
+        if not children and stop.mid_turn_after is not None and sent:
+            # Stopped before it delegated: the stop working, not a miss.
+            result.trajectory.append({
+                "name": stop_hook.CHILDREN_STOPPED_ENTRY,
+                "args": {"states": {}},
+                "status": "completed",
+                "result": "the stopped turn delegated nothing",
+            })
+            return
+        if not children and stop.mid_turn_after is not None:
+            result.errors.append(f"{stop_hook.STOP_ENTRY}: {detail}")
+            return
+        if not children:
+            entry.update(status="error", result="nothing was stopped: the turn delegated nothing")
+            result.errors.append(f"{stop_hook.STOP_ENTRY}: the turn delegated nothing")
+            return
+        if not sent:
+            result.errors.append(f"{stop_hook.STOP_ENTRY}: {detail}")
+        missed = [c for c in children if c.state != stop_hook.CHILD_STOPPED_STATE]
+        result.trajectory.append({
+            "name": stop_hook.CHILDREN_STOPPED_ENTRY,
+            "args": {"states": states},
+            "status": "completed" if sent and not missed else "error",
+            "result": "every child canceled on its executor's word" if not missed else "not every child was canceled by the stop",
+        })
+        if still:
+            when = f"{stop.observe_seconds:.0f}s after the stop" if sent else "when the stop did not go"
+            result.errors.append(
+                f"{stop_hook.STOP_ENTRY}: child(ren) {', '.join(still)} were still running {when}; canceled now"
+            )
+        ended_otherwise = [c for c in missed if c.final]
+        if ended_otherwise:
+            # A child that failed on its executor's word may be a harness
+            # crash or an eviction, which the executor reports too, so the
+            # line says what it read rather than what it means.
+            result.errors.append(
+                f"{stop_hook.STOP_ENTRY}: child(ren) "
+                + ", ".join(f"{c.task_id} ended {c.state or 'with no state'}" for c in ended_otherwise)
+                + ", not canceled (a failed child can be a harness crash or eviction its executor reported)"
             )
 
     def _await_delegated_cards(

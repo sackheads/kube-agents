@@ -307,6 +307,7 @@ class SpecToolRegistryTest(unittest.TestCase):
     HARNESS_ENTRY_MODULES = {
         "harness_stop_sent": "bench/kube_agents_bench/stop_hook.py",
         "harness_cards_stopped": "bench/kube_agents_bench/stop_hook.py",
+        "harness_children_stopped": "bench/kube_agents_bench/stop_hook.py",
         "harness_cancel_reported": "bench/kube_agents_bench/stop_hook.py",
         "harness_pushed_report_stored": "bench/kube_agents_bench/pushed_report.py",
         "harness_idle_wait": "bench/kube_agents_bench/idle_reply.py",

@@ -86,6 +86,15 @@ it writes a third, `harness_cancel_reported`: completed only when the canceled t
 `cardStop` result whose stopped cards are exactly the cards the board shows archived (less any the
 result calls settled) and whose text opens `canceled; ` (#5528).
 
+On the session front door a turn delegates through the gateway's child tasks, not cards, so a
+`[bench:stop]` or `[bench:stop-mid-turn]` run whose door reports the session route writes
+`harness_children_stopped` instead of `harness_cards_stopped` (#8120). The harness reads the
+children off the door's chain read of the opening task every few seconds, for up to `observe`
+seconds, stopping once every child is final. The entry is completed only when every child ended
+`canceled` with the executor as its terminal source. A child the supervisor ended, a child whose
+stream the door couldn't read, or a door that lists no children is infrastructure, not a fail. A
+child still running at the window's end fails the entry, and the harness cancels it by id.
+
 A prompt that starts with `[bench:profile name=<profile> <key>=<value> ...]` sends its ask to that
 AgentProfile as a new top task, with the other fields as the task's parameters, rather than to the
 platform agent ([`bench/kube_agents_bench/profile_hook.py`](../../bench/kube_agents_bench/profile_hook.py),

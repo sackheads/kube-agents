@@ -5714,3 +5714,61 @@ def test_a_plain_final_answer_is_not_graded_with_an_earlier_layout() -> None:
     fold.apply(entry(3, inject.ENTRY_POST, text="Which pool first?", messageId="inj-1"))
     fold.apply(entry(4, inject.ENTRY_POST, text="Drained pool-a; pool-b is next.", messageId="inj-2"))
     assert fold.answer_chat == {}
+
+
+# A stopped ask on the session route (#8120): no cards, so the stop is watched
+# on the gateway's child tasks off the door's chain read.
+
+
+def test_a_stopped_ask_on_the_session_route_is_watched_on_its_children(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stub_gateway.entries = completed_transcript(stub_gateway.task_id, "fanned out")
+    stub_gateway.probe_route = inject.ROUTE_SESSION
+    stub_gateway.probe_children = [
+        {"taskId": "kid-1", "addressee": "platform", "executorState": "canceled", "final": True,
+         "terminalSource": "executor"},
+    ]
+    real = KubeAgentsHarness._stop_session_children
+
+    def refuse_then_watch(self: Any, *a: Any, **k: Any) -> None:
+        # The stop's answer is the no-task refusal; the opening was accepted.
+        refuse_no_task(stub_gateway)
+        real(self, *a, **k)
+
+    def no_cards(*a: Any, **k: Any) -> None:
+        raise AssertionError("the session route has no cards to stop")
+
+    monkeypatch.setattr(KubeAgentsHarness, "_stop_session_children", refuse_then_watch)
+    monkeypatch.setattr(KubeAgentsHarness, "_stop_after_first_card", no_cards)
+    result = KubeAgentsHarness().run(STOPPED_ASK)
+
+    entry = next(e for e in result.trajectory if e["name"] == stop_hook.CHILDREN_STOPPED_ENTRY)
+    assert entry["status"] == "completed"
+    assert entry["args"]["states"] == {"kid-1": {"state": "canceled", "source": "executor"}}
+
+
+def test_a_stopped_ask_on_the_platform_route_still_stops_its_cards(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stub_gateway.probe_route = inject.ROUTE_PLATFORM
+
+    def no_children(*a: Any, **k: Any) -> None:
+        raise AssertionError("the platform route stops cards")
+
+    monkeypatch.setattr(KubeAgentsHarness, "_stop_session_children", no_children)
+    _, answers = run_stopped_ask(stub_gateway, monkeypatch, refuse_no_task)
+
+    assert answers[0][0] is True
+
+
+def test_read_children_is_none_on_a_door_older_than_the_list(stub_gateway: _StubGatewayServer) -> None:
+    stub_gateway.entries = completed_transcript(stub_gateway.task_id, "done")
+    task = inject.InjectTask(
+        base_url=f"http://127.0.0.1:{stub_gateway.server_address[1]}", conversation=CONVERSATION, prompt="p", token=TOKEN
+    )
+
+    assert task.read_children(stub_gateway.task_id, 5.0) is None
+
+    stub_gateway.probe_children = []
+    assert task.read_children(stub_gateway.task_id, 5.0) == ()

@@ -2384,6 +2384,42 @@ class InjectTask:
                 return
             _log.info("inject: the usage of %s is partial; reading it once more", task_id)
 
+    def read_children(self, task_id: str, timeout: float) -> tuple[ProbeChild, ...] | None:
+        """The children of ``task_id``'s chain, from one read on the read route.
+
+        The same chain read as :meth:`_read_usage` (:data:`USAGE_CHAIN`),
+        since only that read lists them (:data:`PROBE_CHILDREN_KEY`), made
+        from the conversation's start with no long poll. A session-route
+        stop polls it to watch each child end (#8120).
+
+        Returns:
+            Each child as the door read its stream, ``()`` when the chain
+            delegated nothing. ``None`` when the door's answer did not cover
+            ``task_id`` or carried no list, which is a door older than the
+            field.
+
+        Raises:
+            InjectUnavailable: The read did not reach the door.
+        """
+        params: dict[str, Any] = {
+            "after": 0,
+            "wait": 0,
+            "task": task_id,
+            PROBE_PARAM: 1,
+            USAGE_PARAM: USAGE_CHAIN,
+        }
+        url = (
+            self.base_url
+            + CONVERSATIONS_PATH
+            + urllib.parse.quote(self.conversation, safe="")
+            + "?"
+            + urllib.parse.urlencode(params)
+        )
+        answered = Probe.from_body(_request(url, timeout, self.token))
+        if answered is None or not answered.could_look or answered.task_id != task_id:
+            return None
+        return answered.children
+
     @staticmethod
     def _note_usage_read(fold: Fold, how: str) -> None:
         """Record how the usage read went, unless the door has answered one."""
