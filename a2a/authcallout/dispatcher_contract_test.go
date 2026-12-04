@@ -124,13 +124,13 @@ func TestTheOperatorsDispatcherMapParses(t *testing.T) {
 // cross the boundary cleanly.
 func TestAccountBoundaryIsolatesControlPlaneSubjects(t *testing.T) {
 	hooks := map[string]Attested{
-		tokenDispatcher:  {ServiceAccount: renderedDispatcherSA},
-		tokenVerifier:    {ServiceAccount: verifierSA},
-		tokenProvision:   {ServiceAccount: provisionSA},
+		tokenDispatcher:       {ServiceAccount: renderedDispatcherSA},
+		tokenVerifier:         {ServiceAccount: verifierSA},
+		tokenProvision:        {ServiceAccount: provisionSA},
 		tokenRenderedOperator: {ServiceAccount: renderedOperatorSA},
-		agentToken:       {ServiceAccount: agentSA},
-		tokenPodA:        {ServiceAccount: sessionSA, PodName: podA, PodUID: "uid-a"},
-		tokenAuditorPod1: {ServiceAccount: "system:serviceaccount:kubeagents-system-profiles:agentprofile-tse-read", PodName: "tse-read-7f9c", PodUID: "uid-tse"},
+		agentToken:            {ServiceAccount: agentSA},
+		tokenPodA:             {ServiceAccount: sessionSA, PodName: podA, PodUID: "uid-a"},
+		tokenAuditorPod1:      {ServiceAccount: "system:serviceaccount:kubeagents-system-profiles:agentprofile-tse-read", PodName: "tse-read-7f9c", PodUID: "uid-tse"},
 	}
 	hooks[tokenBoundaryProbe] = Attested{ServiceAccount: boundaryProbeSA}
 	h := startHarness(t, withBoundaryProbe(t, renderedDispatcherMap(t)), hooks)

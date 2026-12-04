@@ -819,7 +819,7 @@ func harnessEnv() []string {
 		}
 		env = append(env, kv)
 	}
-	return activeHarness.env(env, func(key string) bool { return os.Getenv(key) != "" })
+	return activeHarness.env(env)
 }
 
 // originSeq reads the submission's stream sequence from the pod env, and
