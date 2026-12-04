@@ -161,3 +161,8 @@ def test_a_stop_after_a_turn_that_delegated_nothing_fails():
     result, _, _ = _stop([()])
     assert _entry(result, stop_hook.STOP_ENTRY)["status"] == "error"
     assert result.errors == [f"{stop_hook.STOP_ENTRY}: the turn delegated nothing"]
+
+
+def test_a_door_older_than_the_terminal_source_is_infrastructure_not_a_supervisor_end():
+    with pytest.raises(harness._TransportError, match="older than terminalSource"):
+        _stop([(_child("c1", source=""),)])

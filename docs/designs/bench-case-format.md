@@ -91,8 +91,8 @@ On the session front door a turn delegates through the gateway's child tasks, no
 `harness_children_stopped` instead of `harness_cards_stopped` (#8120). The harness reads the
 children off the door's chain read of the opening task every few seconds, for up to `observe`
 seconds, stopping once every child is final. The entry is completed only when every child ended
-`canceled` with the executor as its terminal source. A child the supervisor ended, a child whose
-stream the door couldn't read, or a door that lists no children is infrastructure, not a fail. A
+`canceled` with the executor as its terminal source. A child the supervisor ended, a final child with no terminal source (a door older than
+the field), a child whose stream the door couldn't read, or a door that lists no children is infrastructure, not a fail. A
 child still running at the window's end fails the entry, and the harness cancels it by id.
 
 A prompt that starts with `[bench:profile name=<profile> <key>=<value> ...]` sends its ask to that

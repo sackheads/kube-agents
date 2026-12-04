@@ -6879,7 +6879,8 @@ class KubeAgentsHarness(AgentHarness):
         verdict is the last read. :data:`stop_hook.CHILDREN_STOPPED_ENTRY`
         completes only when every child ended ``canceled`` on its executor's
         word. A child the supervisor ended, canceled or not, is
-        infrastructure: the executor never confirmed the stop, so the run
+        infrastructure, and so is a final child the door names no source for
+        (a door older than ``terminalSource``): the executor never confirmed the stop, so the run
         cannot say whether it would have, and an evicted or swept child is
         not the agent's miss. So is a child whose stream the door could not
         read, a door that lists no children, and a read that failed
@@ -6953,6 +6954,12 @@ class KubeAgentsHarness(AgentHarness):
         if unread:
             raise _TransportError(
                 f"{stop_hook.CHILDREN_STOPPED_ENTRY}: the door could not read the stream of child(ren) {', '.join(unread)}"
+            )
+        unsourced = [c.task_id for c in children if c.final and not c.terminal_source]
+        if unsourced:
+            raise _TransportError(
+                f"{stop_hook.CHILDREN_STOPPED_ENTRY}: the door does not say whose word ended child(ren) "
+                f"{', '.join(unsourced)} (a door older than terminalSource), so the run cannot say the stop reached them"
             )
         supervised = [c.task_id for c in children if c.final and c.terminal_source != stop_hook.EXECUTOR_SOURCE]
         if supervised:
