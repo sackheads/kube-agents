@@ -475,7 +475,9 @@ def _run_probe(
         if tag:
             tags[step.caller] = tag
         elif "reason" not in result:
-            result["reason"] = "no document holds the canary, so no tag was found"
+            result["reason"] = (
+                "the probe's recall found no document holding the canary (a low-budget recall, so not proof it is absent), so no tag was found"
+            )
     else:
         tag = tags.get(step.caller)
         if not tag:

@@ -288,7 +288,7 @@ def test_a_tag_probe_that_finds_no_document_errors():
     entry = next(e for e in got.entries if e["name"] == dc.PROBE_ENTRY)
     assert (
         entry["status"] == "error"
-        and "no document holds the canary" in entry["result"]["reason"]
+        and "found no document holding the canary" in entry["result"]["reason"]
     )
     assert probe.calls == [("tag", "bank-1", "ORCHID-7741")]
 
