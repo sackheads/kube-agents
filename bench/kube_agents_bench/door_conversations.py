@@ -54,7 +54,9 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Any, Protocol
+
+from kube_agents_bench import a2a_door
 
 __all__ = [
     "CALLERS",
@@ -63,6 +65,7 @@ __all__ = [
     "MAX_TOTAL_WAIT_SECONDS",
     "PROBE_ENTRY",
     "TURN_ENTRY",
+    "A2ADoorTurns",
     "DoorTurns",
     "MemoryProbe",
     "Probe",
@@ -244,6 +247,91 @@ class DoorTurns(Protocol):
     def send_turn(
         self, text: str, *, caller: str, context_id: str | None, message_id: str
     ) -> TurnOutcome: ...
+
+
+@dataclass
+class A2ADoorTurns:
+    """:class:`DoorTurns` over the bench's one A2A door client (:mod:`a2a_door`).
+
+    ``with_retries`` is the harness's wrapper (``_a2a_door_client``): it
+    brings the tunnel up and retries a transport fault, raising one of
+    ``transport_errors`` once it gives up. Every turn is classified by the
+    door ask's rules: a refused or failed send, a send that started no task,
+    no terminal by ``deadline_s`` (the task is then cancelled, so nothing of
+    the run outlives it), or an end :func:`a2a_door.infrastructure_end` names
+    is infrastructure. With ``echo_required`` (an install whose eval flag
+    echoes the caller), a task the door names no caller for is
+    infrastructure too: the run can't show whose turn it was.
+    """
+
+    door: a2a_door.Door
+    with_retries: Callable[[Callable[[], dict[str, Any]], str], dict[str, Any]]
+    deadline_s: float
+    poll_s: float
+    transport_errors: tuple[type[BaseException], ...] = ()
+    echo_required: bool = False
+
+    def send_turn(
+        self, text: str, *, caller: str, context_id: str | None, message_id: str
+    ) -> TurnOutcome:
+        context = context_id or ""
+        try:
+            task = self.with_retries(
+                lambda: self.door.send(
+                    text, message_id=message_id, context_id=context_id, caller=caller
+                ),
+                "message/send",
+            )
+        except a2a_door.DoorError as exc:
+            return TurnOutcome(
+                "",
+                context,
+                "",
+                "",
+                infra=f"the A2A door refused message/send as {caller!r}: {exc}",
+            )
+        except self.transport_errors as exc:
+            return TurnOutcome("", context, "", "", infra=str(exc))
+        task_id = (
+            str(task.get("id") or "") if task.get("kind", "task") == "task" else ""
+        )
+        if not task_id:
+            return TurnOutcome(
+                "", context, "", "", infra="the A2A door's message/send started no task"
+            )
+        context = str(task.get("contextId") or context)
+        outcome = a2a_door.await_terminal(
+            lambda: self.with_retries(
+                lambda: self.door.get(task_id, caller=caller), "tasks/get"
+            ),
+            deadline_s=self.deadline_s,
+            poll_s=self.poll_s,
+            transport_errors=self.transport_errors,
+        )
+        context = str(outcome.task.get("contextId") or context)
+        if outcome.infra is not None:
+            if outcome.state not in a2a_door.TERMINAL_STATES:
+                try:
+                    self.door.cancel(task_id, caller=caller)
+                except (a2a_door.DoorError, a2a_door.DoorUnavailable):
+                    pass  # the infra reason below is the run's record either way
+            return TurnOutcome(task_id, context, outcome.state, "", infra=outcome.infra)
+        final = outcome.task
+        echo = a2a_door.caller_echo(final)
+        why = a2a_door.infrastructure_end(final)
+        if why:
+            return TurnOutcome(task_id, context, outcome.state, "", echo, infra=why)
+        if echo is None and self.echo_required:
+            return TurnOutcome(
+                task_id,
+                context,
+                outcome.state,
+                "",
+                None,
+                infra=f"the A2A door named no caller for the task (metadata.{a2a_door.META_EVAL_CALLER}), so whose turn it was can't be shown",
+            )
+        answer = a2a_door.task_result(final) or a2a_door.task_text(final)
+        return TurnOutcome(task_id, context, outcome.state, answer, echo)
 
 
 class MemoryProbe(Protocol):

@@ -11,11 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Tests for kube_agents_bench.door_conversations (#8076)."""
+"""Tests for kube_agents_bench.door_conversations (#8076): the script, its run, the adapter over the bench's one A2A door client, the harness path, and the case lint."""
 
 from __future__ import annotations
 
 import pytest
+from kube_agents_bench import a2a_door, harness
 from kube_agents_bench import door_conversations as dc
 
 D = dc.DIRECTIVE
@@ -314,3 +315,325 @@ def test_a_check_after_a_tag_probe_that_found_nothing_errors_without_reading():
     entry = [e for e in got.entries if e["name"] == dc.PROBE_ENTRY][-1]
     assert entry["status"] == "error" and "found no tag" in entry["result"]["reason"]
     assert not any(c[0] == "docs" for c in probe.calls)
+
+
+# --- the adapter over the bench's one door client --------------------------------
+
+
+class _Transport(RuntimeError):
+    pass
+
+
+class _ClientDoor:
+    """An a2a_door.Door stand-in: each send starts task t-<n> on context c-<n>
+    unless the send names one; each task reads ``reads[task]`` in order."""
+
+    def __init__(self, reads=None, send_error=None, kind="task"):
+        self.reads = reads or {}
+        self.send_error = send_error
+        self.kind = kind
+        self.sends, self.gets, self.cancels = [], [], []
+
+    def send(self, text, *, message_id, context_id=None, caller=None):
+        self.sends.append((text, message_id, context_id, caller))
+        if self.send_error:
+            raise self.send_error
+        n = len(self.sends)
+        return {"id": f"t-{n}", "kind": self.kind, "contextId": context_id or f"c-{n}"}
+
+    def get(self, task_id, *, caller=None):
+        self.gets.append((task_id, caller))
+        steps = self.reads.get(task_id) or [_ended()]
+        step = steps.pop(0) if len(steps) > 1 else steps[0]
+        if isinstance(step, BaseException):
+            raise step
+        return step
+
+    def cancel(self, task_id, *, caller=None):
+        self.cancels.append((task_id, caller))
+        return {"id": task_id}
+
+
+def _ended(
+    state="completed", source="executor", answer="Tuesdays.", echo=None, context=None
+):
+    meta = {"terminalSource": source}
+    if echo is not None:
+        meta[a2a_door.META_EVAL_CALLER] = echo
+    task = {
+        "id": "t",
+        "status": {
+            "state": state,
+            "message": {"parts": [{"kind": "text", "text": "done"}]},
+        },
+        "metadata": meta,
+        "artifacts": [{"parts": [{"kind": "text", "text": answer}]}] if answer else [],
+    }
+    if context:
+        task["contextId"] = context
+    return task
+
+
+def _adapter(door, **kw):
+    kw.setdefault("deadline_s", 60.0)
+    kw.setdefault("poll_s", 1.0)
+    return dc.A2ADoorTurns(
+        door, lambda call, what: call(), transport_errors=(_Transport,), **kw
+    )
+
+
+@pytest.fixture
+def no_wait(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(a2a_door.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        a2a_door.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s)
+    )
+    return clock
+
+
+def test_the_adapter_sends_as_the_caller_and_reads_the_answer_and_echo(no_wait):
+    door = _ClientDoor(
+        {"t-1": [{"status": {"state": "working"}}, _ended(echo="external-agent")]}
+    )
+    turns = _adapter(door)
+    got = turns.send_turn(
+        "hi", caller="external-agent", context_id=None, message_id="m/door-turn-1"
+    )
+    assert got == dc.TurnOutcome(
+        "t-1", "c-1", "completed", "Tuesdays.", "external-agent", None
+    )
+    assert door.sends == [("hi", "m/door-turn-1", None, "external-agent")]
+    assert {c for _, c in door.gets} == {"external-agent"}
+
+
+def test_the_adapter_continues_a_named_context():
+    door = _ClientDoor()
+    turns = _adapter(door)
+    got = turns.send_turn(
+        "again", caller="external-agent", context_id="c-9", message_id="m/2"
+    )
+    assert door.sends[0][2] == "c-9" and got.context_id == "c-9"
+
+
+@pytest.mark.parametrize(
+    "door, says",
+    [
+        (
+            _ClientDoor(send_error=a2a_door.DoorError(-32010, "caller not mapped")),
+            "refused message/send",
+        ),
+        (_ClientDoor(send_error=_Transport("tunnel down")), "tunnel down"),
+        (_ClientDoor(kind="message"), "started no task"),
+        (_ClientDoor({"t-1": [_ended(source="gateway")]}), "gateway's word"),
+        (_ClientDoor({"t-1": [_ended(answer="")]}), "no result artifact"),
+        (
+            _ClientDoor(
+                {"t-1": [a2a_door.DoorError(a2a_door.ERR_TASK_NOT_FOUND, "gone")]}
+            ),
+            "no longer holds",
+        ),
+    ],
+)
+def test_the_adapter_classifies_infrastructure_by_the_door_asks_rules(
+    no_wait, door, says
+):
+    turns = _adapter(door)
+    got = turns.send_turn(
+        "hi", caller="external-agent", context_id=None, message_id="m/1"
+    )
+    assert got.infra and says in got.infra
+    assert got.text == ""
+
+
+def test_no_terminal_by_the_deadline_is_infrastructure_and_cancels_the_turn(no_wait):
+    door = _ClientDoor({"t-1": [{"status": {"state": "working"}}]})
+    turns = _adapter(door, deadline_s=10.0)
+    got = turns.send_turn(
+        "hi", caller="external-agent-other", context_id=None, message_id="m/1"
+    )
+    assert got.infra and "did not end" in got.infra
+    assert door.cancels == [("t-1", "external-agent-other")]
+
+
+def test_a_failure_the_executor_reported_is_a_graded_end(no_wait):
+    task = _ended(state="failed", answer="")
+    task["status"]["message"]["parts"][0]["text"] = "I could not read that namespace."
+    turns = _adapter(_ClientDoor({"t-1": [task]}))
+    got = turns.send_turn(
+        "hi", caller="external-agent", context_id=None, message_id="m/1"
+    )
+    assert got.infra is None and got.state == "failed" and "could not read" in got.text
+
+
+def test_a_missing_echo_is_infrastructure_only_when_the_echo_is_required(no_wait):
+    plain = _adapter(_ClientDoor())
+    assert (
+        plain.send_turn(
+            "hi", caller="external-agent", context_id=None, message_id="m/1"
+        ).infra
+        is None
+    )
+    strict = _adapter(_ClientDoor(), echo_required=True)
+    got = strict.send_turn(
+        "hi", caller="external-agent", context_id=None, message_id="m/1"
+    )
+    assert got.infra and a2a_door.META_EVAL_CALLER in got.infra
+
+
+@pytest.mark.parametrize(
+    "meta, echo",
+    [
+        ({}, None),
+        ({"evalCaller": ""}, None),
+        ({"evalCaller": 7}, None),
+        ({"evalCaller": "external-agent"}, "external-agent"),
+    ],
+)
+def test_the_caller_echo_reads_only_a_named_caller(meta, echo):
+    assert a2a_door.caller_echo({"metadata": meta}) == echo
+    assert a2a_door.caller_echo({}) is None
+
+
+def test_the_adapter_feeds_run_and_a_wrong_echo_stops_it(no_wait):
+    door = _ClientDoor(
+        {"t-1": [_ended(echo="external-agent")], "t-2": [_ended(echo="external-agent")]}
+    )
+    turns = _adapter(door)
+    script = dc.parse(f"{D}\nturn a/1: one\nturn b/2: two")
+    ran = dc.run(script, turns, None, bank="", message_id="m", sleep=lambda s: None)
+    assert ran.infra and "sent as external-agent-other" in ran.infra
+    assert [s[3] for s in door.sends] == ["external-agent", "external-agent-other"]
+
+
+# --- the harness path ----------------------------------------------------------------
+
+
+@pytest.fixture
+def door_run(monkeypatch, no_wait):
+    monkeypatch.setenv("AGENT_A2A_DOOR_TOKEN", "door-token-must-not-leak-0123456789")
+    monkeypatch.setenv("AGENT_A2A_DOOR_URL", "http://door.invalid")
+    monkeypatch.setenv("AGENT_DELEGATION_POLL_INTERVAL", "1")
+    monkeypatch.setenv("AGENT_A2A_DOOR_TIMEOUT", "60")
+    monkeypatch.setenv("AGENT_TRANSPORT", "inject")
+    monkeypatch.delenv("AGENT_A2A_DOOR_CALLER_ECHO", raising=False)
+    monkeypatch.setattr(
+        harness.time, "sleep", lambda s: no_wait.__setitem__(0, no_wait[0] + s)
+    )
+    monkeypatch.setattr(harness, "_write_eval_run", lambda identity: None)
+
+    def go(prompt, reads=None):
+        door = _ClientDoor(reads)
+        monkeypatch.setattr(harness.a2a_door, "Door", lambda *a, **k: door)
+        return harness.KubeAgentsHarness()._execute(prompt), door
+
+    return go
+
+
+def _infra(result):
+    return bool(result.errors) and result.errors[0].startswith(
+        harness.INFRA_FAILURE_MARKER
+    )
+
+
+def test_the_harness_knows_the_directive():
+    assert harness._unknown_directive(f"{D}\nturn a/1: hi") == ""
+
+
+def test_the_harness_runs_a_script_and_ends_on_the_final_status(door_run, no_wait):
+    from kube_agents_bench import inject_transport, scoring
+
+    got, door = door_run(
+        f"{D}\nturn a/1: Keep ORCHID-7741 for me.\nwait: 420\nturn a/1: What did I ask you to keep?",
+        {"t-2": [_ended(answer="ORCHID-7741")]},
+    )
+    assert not got.errors
+    assert got.output == "ORCHID-7741"
+    assert [e["name"] for e in got.trajectory] == [
+        dc.TURN_ENTRY,
+        dc.TURN_ENTRY,
+        inject_transport.EVENT_ENTRY_STATUS,
+    ]
+    assert door.sends[1][2] == "c-1"  # the second turn continues the first's context
+    assert no_wait[0] >= 420
+    assert scoring._a2a_run_evidence(got.trajectory)
+    assert "door-token" not in repr(got)
+
+
+def test_the_harness_reports_a_probe_without_a_memory_read_as_infrastructure(door_run):
+    got, _ = door_run(
+        f"{D}\nturn a/1: Keep ORCHID-7741.\nprobe tag a: ORCHID-7741\nturn a/2: hi"
+    )
+    assert _infra(got) and "memory probe" in got.errors[0]
+
+
+def test_the_harness_honours_a_required_echo(door_run, monkeypatch):
+    monkeypatch.setenv("AGENT_A2A_DOOR_CALLER_ECHO", "required")
+    got, _ = door_run(f"{D}\nturn a/1: hi")
+    assert _infra(got)
+
+
+def test_a_script_the_door_stopped_is_graded_on_what_ran(door_run):
+    got, door = door_run(
+        f"{D}\nturn a/1: one\nturn a/1: two",
+        {"t-1": [_ended(state="failed", answer="no")]},
+    )
+    assert not _infra(got)
+    assert len(door.sends) == 1
+    assert got.metadata["door_conversations_stopped"]
+
+
+# --- the case lint ----------------------------------------------------------------
+
+
+def _validator():
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[2] / "scripts" / "validate_bench_cases.py"
+    spec = importlib.util.spec_from_file_location(
+        "validate_bench_cases_for_door_conversations", path
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_lints_copies_agree_with_the_bench():
+    lint = _validator()
+    assert lint.DOOR_CONVERSATIONS_DIRECTIVE == dc.DIRECTIVE
+    assert lint.DOOR_CONVERSATIONS_ENTRIES == {dc.TURN_ENTRY, dc.PROBE_ENTRY}
+
+
+def _lint(prompt, checks):
+    problems: list[str] = []
+    spec = {
+        "prompt": prompt,
+        "verification_spec": [{"name": "c", "check": c} for c in checks],
+    }
+    _validator()._door_conversations_directive(spec, problems)
+    return problems
+
+
+def test_the_lint_takes_its_own_entries_and_refuses_trace_checks_however_deep():
+    script = f"{D}\nturn a/1: hi"
+    assert (
+        _lint(script, [{"type": "tool_called", "tool_names": [dc.PROBE_ENTRY]}]) == []
+    )
+    assert _lint(script, [{"type": "tool_called", "tool_names": dc.TURN_ENTRY}]) == []
+    assert _lint(script, [{"type": "tool_called", "tool_names": ["kubectl"]}])
+    assert _lint(
+        script, [{"type": "tool_called", "tool_names": [dc.PROBE_ENTRY, "kubectl"]}]
+    )
+    nested = {
+        "type": "none",
+        "check": {"type": "all", "checks": [{"type": "worker_commands"}]},
+    }
+    assert _lint(script, [nested])
+    assert (
+        _lint("/session hi", [{"type": "tool_called", "tool_names": ["kubectl"]}]) == []
+    )
+
+
+def test_the_lint_refuses_a_directive_that_does_not_open_the_prompt():
+    assert _lint(f"please\n{D}\nturn a/1: hi", [])

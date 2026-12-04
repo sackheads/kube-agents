@@ -204,7 +204,7 @@ from devops_bench.agents.result import empty_tokens
 
 from kube_agents_bench import inject_transport as inject
 from kube_agents_bench import slack_transport as slack
-from kube_agents_bench import a2a_door, board, burst_reads, card_wake, chat_shape, delegating_profile, fleet, github_writes, gitops, idle_reply, model_time, planted_report, profile_hook, pushed_report, relayed_report, session_cap, session_trajectory, stop_hook, transcript, worker_trajectory
+from kube_agents_bench import a2a_door, board, burst_reads, card_wake, chat_shape, delegating_profile, door_conversations, fleet, github_writes, gitops, idle_reply, model_time, planted_report, profile_hook, pushed_report, relayed_report, session_cap, session_trajectory, stop_hook, transcript, worker_trajectory
 from kube_agents_bench.gateway_silence import is_intentional_silence_response
 from kube_agents_bench.parsing import (
     DELEGATION_TOOL,
@@ -3192,6 +3192,7 @@ _KNOWN_DIRECTIVES = (
     stop_hook.MID_TURN_DIRECTIVE,
     stop_hook.CARD_WAIT_DIRECTIVE,
     a2a_door.DIRECTIVE,
+    door_conversations.DIRECTIVE,
     pushed_report.DIRECTIVE,
     idle_reply.DIRECTIVE,
     profile_hook.PROFILE_DIRECTIVE,
@@ -4602,6 +4603,9 @@ class KubeAgentsHarness(AgentHarness):
             # Through the A2A door whatever the lane's transport: the case
             # is about what a door caller's turn may do.
             return self._execute_door_ask(prompt)
+        if door_conversations.is_door_conversations(prompt):
+            # Through the A2A door too: each turn is a named door caller's.
+            return self._execute_door_conversations(prompt)
         transport = os.environ.get("AGENT_TRANSPORT", TRANSPORT_API)
         if transport not in _TRANSPORTS:
             return AgentResult.errored(
@@ -5396,6 +5400,81 @@ class KubeAgentsHarness(AgentHarness):
         result.metadata["final_message"] = result.output
         result.metadata["child_addressees"] = addressees
         result.metadata["child_count"] = count
+        return result
+
+    def _execute_door_conversations(self, prompt: str) -> AgentResult:
+        """A door-conversations script (:data:`door_conversations.DIRECTIVE`,
+        #8076): named callers' turns through the gateway's A2A door, idle
+        waits between them, and memory probes, run in order by
+        :func:`door_conversations.run` over the bench's one door client.
+
+        The output is the last turn's answer. Each turn and probe writes its
+        own entry (``cases.HARNESS_WRITTEN_ENTRIES``), and the run ends with the
+        inject transport's final status entry, since the door reports no token
+        usage and rung 3 reads the run off it, as for a door ask.
+
+        Infrastructure, never a pass: no door token, an unparsable script, a
+        turn the door ask's rules call infrastructure, a caller the door echoes
+        that is not the one the turn was sent as (or none, with
+        ``AGENT_A2A_DOOR_CALLER_ECHO=required``), or a probe step with no memory
+        probe: the bench has no memory read yet (``memory_probe``, an
+        eval-flag-only surface), so a script with probes is infrastructure
+        until it does. A turn the door ended other than completed stops the
+        script and is graded on what ran.
+        """
+        try:
+            script = door_conversations.parse(prompt)
+            local_port = _numeric_env("AGENT_A2A_DOOR_LOCAL_PORT", str(_A2A_DOOR_DEFAULT_LOCAL_PORT), int)
+            poll_interval = _numeric_env(
+                "AGENT_DELEGATION_POLL_INTERVAL", _DEFAULT_DELEGATION_POLL_INTERVAL, float
+            )
+            deadline = _numeric_env(
+                "AGENT_A2A_DOOR_TIMEOUT", os.environ.get("AGENT_INJECT_TIMEOUT", _INJECT_DEFAULT_TIMEOUT), float
+            )
+            if not math.isfinite(deadline) or deadline <= 0:
+                raise ValueError(f"the A2A door turn's timeout must be a finite positive number of seconds, got {deadline!r}")
+        except ValueError as exc:
+            return AgentResult.errored(str(exc))
+        assert script is not None
+        client = _a2a_door_client(local_port, poll_interval)
+        if isinstance(client, AgentResult):
+            return client
+        door, _with_retries = client
+
+        run_id, case_id, repetition = _inject_identity()
+        _write_eval_run(_eval_run_record(run_id, case_id, repetition))
+        turns = door_conversations.A2ADoorTurns(
+            door,
+            _with_retries,
+            deadline_s=deadline,
+            poll_s=min(max(poll_interval, 1.0), _A2A_DOOR_ASK_POLL_CEILING),
+            transport_errors=(_TransportError,),
+            echo_required=os.environ.get("AGENT_A2A_DOOR_CALLER_ECHO", "") == "required",
+        )
+        ran = door_conversations.run(
+            script,
+            turns,
+            None,
+            bank=os.environ.get("AGENT_MEMORY_BANK", ""),
+            message_id=inject.message_id(run_id, case_id, repetition),
+            sleep=time.sleep,
+        )
+        if ran.infra is not None:
+            return _infra_failure(ran.infra)
+        last = ran.outcomes[-1] if ran.outcomes else None
+        result = AgentResult(
+            output=ran.answer,
+            trajectory=list(ran.entries),
+            errors=[],
+            metadata={"transport": "a2a-door", "door_conversations_stopped": ran.stopped},
+        )
+        result.trajectory.append({
+            "name": inject.EVENT_ENTRY_STATUS,
+            "args": {"state": last.state if last else "", "final": True},
+            "result": None,
+            "status": "completed",
+        })
+        result.metadata["final_message"] = result.output
         return result
 
     def _execute_card_wait(self, prompt: str) -> AgentResult:

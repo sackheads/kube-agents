@@ -86,6 +86,11 @@ ERR_TASK_NOT_FOUND = -32001
 #: it minted.
 META_CHILD_ADDRESSEES = "childAddressees"
 META_CHILD_COUNT = "childCount"
+#: The task metadata key under which the door echoes the caller it admitted
+#: the task as, by name (``external-agent``), on an install with the eval
+#: flag on; absent with it off. Distinct from the inbound ``caller`` key, so
+#: an echo can't be taken for a request field.
+META_EVAL_CALLER = "evalCaller"
 
 #: The door-ask directive: ``[bench:a2a-door caller=<name>]`` on the prompt's
 #: first line, the ask after it.
@@ -290,6 +295,16 @@ def chain_of(task: dict[str, Any]) -> tuple[list[str] | None, int | None]:
     if type(count) is not int or count < 0:
         return None, None
     return list(names), count
+
+
+def caller_echo(task: dict[str, Any]) -> str | None:
+    """The caller the door admitted ``task`` as (:data:`META_EVAL_CALLER`), or
+    ``None`` when the task names none: an install without the eval flag, or a
+    gateway older than the echo. A value that isn't a non-empty string reads
+    as absent too."""
+    meta = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
+    echo = meta.get(META_EVAL_CALLER)
+    return echo if isinstance(echo, str) and echo else None
 
 
 @dataclass(frozen=True)

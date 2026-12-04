@@ -1711,6 +1711,59 @@ def _door_ask_directive(spec: dict[str, Any], problems: list[str]) -> None:
         )
 
 
+# The door-conversations directive (bench/kube_agents_bench/door_conversations.py
+# DIRECTIVE, #8076) and the entries its harness writes (TURN_ENTRY, PROBE_ENTRY).
+# Duplicated rather than imported, as above; bench/tests/test_door_conversations.py
+# asserts they agree.
+DOOR_CONVERSATIONS_DIRECTIVE = "[bench:door-conversations]"
+DOOR_CONVERSATIONS_ENTRIES = frozenset({"harness_door_turn", "harness_memory_probe"})
+
+
+def _door_conversations_directive(spec: dict[str, Any], problems: list[str]) -> None:
+    """A door-conversations run's trajectory carries no tool calls either:
+    only the harness's own turn and probe entries. A worker or report-times
+    check reads calls it never carries, and so does a tool_called leaf naming
+    anything but those two entries (or reading their results or arguments as
+    the trace's), so the lint refuses them. The directive must open the
+    prompt."""
+    prompt = spec.get("prompt")
+    if not isinstance(prompt, str) or DOOR_CONVERSATIONS_DIRECTIVE not in prompt:
+        return
+    if not prompt.lstrip().startswith(DOOR_CONVERSATIONS_DIRECTIVE):
+        problems.append(
+            f"prompt: {DOOR_CONVERSATIONS_DIRECTIVE} must open the prompt, or it reaches the agent as text"
+        )
+        return
+
+    def walk(node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                walk(item)
+            return
+        if not isinstance(node, dict):
+            return
+        kind = node.get("type")
+        if kind in DOOR_ASK_TRACE_CHECK_TYPES - {"tool_called"}:
+            problems.append(
+                f"verification_spec: a {kind} check on a door-conversations run ({DOOR_CONVERSATIONS_DIRECTIVE}) "
+                "reads tool calls its trajectory never carries; grade the answer, the cluster, or its own entries"
+            )
+        elif kind == "tool_called":
+            names = node.get("tool_names")
+            names = [names] if isinstance(names, str) else names
+            if not isinstance(names, list) or not names or not set(names) <= DOOR_CONVERSATIONS_ENTRIES:
+                problems.append(
+                    f"verification_spec: a tool_called check on a door-conversations run ({DOOR_CONVERSATIONS_DIRECTIVE}) "
+                    f"may name only its own entries ({', '.join(sorted(DOOR_CONVERSATIONS_ENTRIES))}), got {names!r}"
+                )
+        for key in CHECK_CHILD_KEYS:
+            walk(node.get(key))
+
+    for entry in spec.get("verification_spec") or []:
+        if isinstance(entry, dict):
+            walk(entry.get("check"))
+
+
 def _profile_directive(spec: dict[str, Any], problems: list[str]) -> None:
     """A prompt that opens with [bench:profile ...] parses as the harness reads
     it (profile_hook). A malformed one errors every run before the agent sees
@@ -2227,6 +2280,7 @@ def validate_case(
     _fleet_prompt_placeholders(spec, problems, name in FIXTURE_NOT_READY)
     _profile_directive(spec, problems)
     _door_ask_directive(spec, problems)
+    _door_conversations_directive(spec, problems)
     _delegating_profile(name, spec, problems)
     for entry_name, audit, field, text in slugless_forbids(spec):
         if (name, text) not in SLUGLESS_FORBID_OK:
