@@ -573,6 +573,20 @@ type fakeConversations struct {
 	postsAtMark []int
 	// kept records KeepReport calls as "conversation root text".
 	kept []string
+	// cardReports records CardReport calls as "conversation replyTo answerTo text".
+	cardReports []string
+}
+
+func (f *fakeConversations) CardReport(conversation, replyTo, answerTo, text string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cardReports = append(f.cardReports, conversation+" "+replyTo+" "+answerTo+" "+text)
+}
+
+func (f *fakeConversations) cardReportsSeen() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.cardReports...)
 }
 
 func (f *fakeConversations) KeepReport(conversation, root, text string) {

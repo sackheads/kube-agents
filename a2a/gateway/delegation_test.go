@@ -2904,10 +2904,12 @@ func TestTheWakeWithCardsPendingIncludesNote(t *testing.T) {
 	}
 }
 
-// TestAChildEndingWithCardsPendingWakesWithPendingNote verifies that when a
-// delegated child completes with terminal mark signaling pending cards,
-// the gateway wakes the parent session with wakeCardsPendingNote.
-func TestAChildEndingWithCardsPendingWakesWithPendingNote(t *testing.T) {
+// TestAChildEndingWithCardsPendingHoldsItsWakeForTheReport (#8909): a
+// delegated child that completes with a terminal mark saying cards are
+// pending ended at its acknowledgement, so the session's wake is held until
+// the card's report arrives, and then hands the session the report, not the
+// acknowledgement.
+func TestAChildEndingWithCardsPendingHoldsItsWakeForTheReport(t *testing.T) {
 	t.Parallel()
 	r, spawn := startRigWithSpawner(t)
 	conv := "discord:g1/t-wake-cards-pending"
@@ -2952,12 +2954,18 @@ func TestAChildEndingWithCardsPendingWakesWithPendingNote(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	waitHeldWake(t, r, conv, child.TaskID)
+	if n := len(spawn.calls()); n != 1 {
+		t.Fatalf("spawns = %d before the card's report, want the wake held", n)
+	}
+	deliverCardReport(r, conv, child.TaskID, "plan-1", "per-cluster table: memory limits ok")
 	waitFor(t, "wake spawn", func() bool { return len(spawn.calls()) == 2 })
-	wakeSession := spawn.calls()[1].Session
-	wake := r.awaitTask(t, wakeSession)
-	wakeContent := envText(t, wake)
-	if !strings.Contains(wakeContent, wakeCardsPendingNote) {
-		t.Fatalf("wake text does not contain pending cards note: %q", wakeContent)
+	wakeContent := envText(t, r.awaitTask(t, spawn.calls()[1].Session))
+	if !strings.Contains(wakeContent, heldWakeArrived) || !strings.Contains(wakeContent, "per-cluster table: memory limits ok") {
+		t.Fatalf("wake text = %q, want the card line and the report", wakeContent)
+	}
+	if strings.Contains(wakeContent, "focusing on memory limits") || strings.Contains(wakeContent, wakeCardsPendingNote) {
+		t.Fatalf("wake text = %q carries the acknowledgement or the pending note", wakeContent)
 	}
 }
 
@@ -3039,7 +3047,7 @@ func handOff(t *testing.T, exec *lib.TaskExecution) {
 // bridge publishes the handoff artifact but no cards mark; the wake still
 // carries the cards-pending note. The child's terminal here has no chat
 // message at all.
-func TestAHandoffWithoutTheMarkStillWakesSayingTheCardIsRunning(t *testing.T) {
+func TestAHandoffWithoutTheMarkHoldsTheWakeForTheReport(t *testing.T) {
 	t.Parallel()
 	r, spawn := startRigWithSpawner(t)
 	conv := "slack:C1/t-handoff-nomark"
@@ -3048,22 +3056,31 @@ func TestAHandoffWithoutTheMarkStillWakesSayingTheCardIsRunning(t *testing.T) {
 	handOff(t, cexec)
 	completeTask(t, cexec, "focusing on memory limits")
 
+	// The handoff alone (Google Chat, or Slack with the UX flag off, #3258)
+	// holds the wake as the mark does.
+	waitHeldWake(t, r, conv, child.TaskID)
+	deliverCardReport(r, conv, child.TaskID, "plan-1", "the card's report")
 	waitFor(t, "wake spawn", func() bool { return len(spawn.calls()) == 2 })
 	wake := r.awaitTask(t, spawn.calls()[1].Session)
-	if got := envText(t, wake); !strings.Contains(got, wakeCardsPendingNote) || !strings.Contains(got, "focusing on memory limits") {
-		t.Fatalf("wake text = %q, want the cards-pending note and the acknowledgement", got)
+	if got := envText(t, wake); !strings.Contains(got, "the card's report") || strings.Contains(got, "focusing on memory limits") {
+		t.Fatalf("wake text = %q, want the report and not the acknowledgement", got)
 	}
-	// A card report still to come: the wake gets no grant (wakeMayDelegate,
-	// #6861), since asking again for that report is the #2819 loop.
+	// With the report in, no card report is still to come, so the wake's
+	// grant is wakeMayDelegate's with nothing pending, and its text closes
+	// on the guide that matches the grant.
 	var auth Authority
 	if err := json.Unmarshal(wake.Authority, &auth); err != nil {
 		t.Fatal(err)
 	}
-	if auth.Via == nil || auth.Via.Delegate {
-		t.Fatalf("a wake with a card report to come has via %+v, want no delegate", auth.Via)
+	if auth.Via == nil {
+		t.Fatal("the held wake carries no via")
 	}
-	if got := envText(t, wake); !strings.HasSuffix(got, wakeNoDelegate) {
-		t.Fatalf("a wake with a card report to come closes with %q", got[max(0, len(got)-120):])
+	end := wakeNoDelegate
+	if auth.Via.Delegate {
+		end = wakeMayDelegateTo
+	}
+	if got := envText(t, wake); !strings.HasSuffix(got, end) {
+		t.Fatalf("a wake with delegate=%v closes with %q", auth.Via.Delegate, got[max(0, len(got)-120):])
 	}
 	for _, p := range r.adapter.postTexts() {
 		if p == lib.HandoffCards {
@@ -3124,10 +3141,13 @@ func TestAHandoffAckedBeforeARestartIsReadOffTheReplay(t *testing.T) {
 		drainRelayDurable(t, r.url)
 	})
 	completeTask(t, cexec, "on it")
+	// The signal read off the replay holds the wake as a live one does.
+	waitHeldWake(t, r2, conv, child.TaskID)
+	deliverCardReport(r2, conv, child.TaskID, "plan-1", "report after the restart")
 	waitFor(t, "wake spawn", func() bool { return len(spawn2.calls()) == 1 })
 	wake := r2.awaitTask(t, spawn2.calls()[0].Session)
-	if got := envText(t, wake); !strings.Contains(got, wakeCardsPendingNote) {
-		t.Fatalf("wake text after a restart = %q, want the cards-pending note read off the replay", got)
+	if got := envText(t, wake); !strings.Contains(got, "report after the restart") {
+		t.Fatalf("wake text after a restart = %q, want the report", got)
 	}
 }
 

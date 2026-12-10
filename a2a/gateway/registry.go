@@ -197,6 +197,11 @@ type SessionRecord struct {
 	// serializes nothing, steers nothing, is no status ask's subject, and
 	// never counts as a task the conversation ran.
 	CardStop *CardStopRun `json:"cardStop,omitempty"`
+	// HeldWake is a session wake the gateway is holding until a delegated
+	// child's card report arrives (#8909, held_wake.go), nil when there is
+	// none. An older gateway ignores the field, and its next write of the
+	// record drops it: the wake is lost and the card report still posts.
+	HeldWake *HeldWake `json:"heldWake,omitempty"`
 	// RetiredCardStops are the last controls that ended, newest last, at most
 	// cardStopRetiredKept, kept so a late event for one is dropped even when
 	// its task index outlived the route's retirement (a failed DropTask):

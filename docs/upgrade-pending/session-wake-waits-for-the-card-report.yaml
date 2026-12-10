@@ -1,0 +1,2 @@
+change: "a session waits for a delegated card's report before it answers"
+meets: "Every install with chat sessions. When a session delegates to the Platform Agent and the work goes to a Cluster Agent card, the session now answers when the card's report arrives, from that report, not from the Platform Agent's acknowledgement. If no report arrives within 30 minutes (or the task deadline, if shorter), it says so. A new message from the person drops the wait. Rolling back drops any wait in progress: the card's report still posts, with no follow-up from the session."

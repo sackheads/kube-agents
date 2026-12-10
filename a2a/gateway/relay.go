@@ -1714,6 +1714,12 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 		if turnsUnread {
 			wakeResult, wakeReason = withTurnsUnread(result), withTurnsUnread(reason)
 		}
+		// A child whose work went to cards ended at its acknowledgement:
+		// the wake waits for the card's report (held_wake.go, #8909).
+		if holdsWake(rec.Key, s.Status.State, toCards) {
+			g.holdWake(rec, ref, s.Status.State, turns, wakeResult, wakeReason, true)
+			return false
+		}
 		if woken, why := g.wakeSession(ctx, rec, ref, s.Status.State, turns, wakeResult, wakeReason, true, toCards); !woken {
 			g.observeChildEnd(rec, ref, s.Status.State, source, reason, why)
 		}

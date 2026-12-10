@@ -277,6 +277,10 @@ type Notifier struct {
 	// conversation's marks draw in the order their posts landed.
 	marks     chan notifyMarkJob
 	marksOnce sync.Once
+	// cardReports feeds the held-wake worker (queueCardReport), started on
+	// first use as the mark worker is.
+	cardReports chan notifyCardReportJob
+	reportsOnce sync.Once
 
 	// kept keeps the home posts refused for want of a home channel
 	// (notify_refused.go). storeMu orders the store's read-modify-writes
@@ -543,6 +547,42 @@ func (n *Notifier) reply(job notifyJob, r lib.NotifyReply) {
 		if marker, ok := n.conv.(notifyMarker); ok {
 			n.queueMark(notifyMarkJob{conversation: job.req.Conversation, update: job.req.Update, mark: *job.mark, marker: marker})
 		}
+	}
+	// A card's report that landed in a conversation may be what a held wake
+	// waits for (held_wake.go, #8909). After the answer and off the worker,
+	// as the mark is: the route never blocks on a session lock.
+	if r.Error == "" && r.MessageID != "" && job.req.Report && job.req.Conversation != "" && job.req.Update == "" {
+		if reporter, ok := n.conv.(heldWakeReporter); ok {
+			n.queueCardReport(notifyCardReportJob{
+				conversation: job.req.Conversation, replyTo: job.req.ReplyTo, answerTo: job.req.AnswerTo,
+				text: job.req.Text, reporter: reporter,
+			})
+		}
+	}
+}
+
+// notifyCardReportJob is one card report for the held-wake worker.
+type notifyCardReportJob struct {
+	conversation, replyTo, answerTo, text string
+	reporter                              heldWakeReporter
+}
+
+// queueCardReport hands a card report to its worker without waiting. A full
+// queue drops it, logged: the held wake then starts when its hold runs out,
+// saying no report came, and the report itself is already posted.
+func (n *Notifier) queueCardReport(job notifyCardReportJob) {
+	n.reportsOnce.Do(func() {
+		n.cardReports = make(chan notifyCardReportJob, notifyQueueDepth)
+		go func() {
+			for j := range n.cardReports {
+				j.reporter.CardReport(j.conversation, j.replyTo, j.answerTo, j.text)
+			}
+		}()
+	})
+	select {
+	case n.cardReports <- job:
+	default:
+		n.log.Warn("notify: card report not checked against a held wake; the queue is full", "conversation", job.conversation)
 	}
 }
 

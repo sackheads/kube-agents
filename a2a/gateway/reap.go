@@ -84,6 +84,7 @@ func (g *Gateway) reapSession(ctx context.Context, rec *SessionRecord) {
 	g.boundAskCopy(ctx, rec)
 	g.noticeChildWaiting(ctx, rec)
 	g.noticeNoFirstEvent(ctx, rec)
+	g.expireHeldWake(withoutParking(ctx), rec)
 
 	// Prune records older than SessionTTL whose pod has been reaped (or never
 	// incarnated); sessionPruneDue has the whole test.

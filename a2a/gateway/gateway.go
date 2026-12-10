@@ -1717,6 +1717,14 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	// held (it started before a restart) is given up here, before the stop
 	// switch reads it as in flight.
 	g.expireCardStop(ctx, rec, authority)
+	// A held wake (#8909) is dropped by any human turn: the person has moved
+	// on, and the card's report still posts on its own. Written now, so a
+	// report that lands while this turn runs finds nothing to start.
+	if g.dropHeldWake(rec, "a human turn arrived") {
+		if err := g.reg.Put(ctx, rec); err != nil {
+			g.log.Error("held wake: record write failed after a human turn dropped it", "conversation", rec.Key, "err", err)
+		}
+	}
 
 	active := rec.ActiveTask
 	// The status matcher's wide rule only where a stolen steer costs
