@@ -94,6 +94,30 @@ const (
 // cards.
 const HandoffCards = "cards"
 
+// HandoffFiled is the ArtifactHandoff's optional data part (#8909): how many
+// kanban cards the task filed, as the executor's board read counted them at
+// its terminal. Additive: a reader that knows only the text part reads the
+// handoff as before, and a handoff without it says nothing of the count.
+type HandoffFiled struct {
+	Cards int `json:"cards"`
+}
+
+// HandoffFiledOf reads the count off a handoff's parts: the first data part
+// that decodes as a HandoffFiled with a positive count. false when there is
+// none.
+func HandoffFiledOf(parts []Part) (int, bool) {
+	for _, p := range parts {
+		if p.Kind != "data" || len(p.Data) == 0 {
+			continue
+		}
+		var f HandoffFiled
+		if err := json.Unmarshal(p.Data, &f); err == nil && f.Cards > 0 {
+			return f.Cards, true
+		}
+	}
+	return 0, false
+}
+
 // Usage is one finished turn's cost, the ArtifactUsage data part. Model is
 // the model the executor asked for or was told it ran; InputTokens is every
 // token the model read for the turn, cached reads included, and OutputTokens

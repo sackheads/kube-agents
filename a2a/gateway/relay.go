@@ -241,6 +241,9 @@ type relayState struct {
 	// work to kanban cards that report into the conversation themselves
 	// (#3258).
 	handoff bool
+	// handoffFiled is the handoff's count of the cards the task filed
+	// (lib.HandoffFiled), 0 when it carried none (#8909).
+	handoffFiled int
 	// local is set when this gateway started the task (startTaskWith), so
 	// every event of it reached this process's relay: an event acked and
 	// lost before its batch takes a crash, and a restart starts the task's
@@ -1170,6 +1173,9 @@ func (g *Gateway) applyArtifact(ctx context.Context, rec *SessionRecord, rs *rel
 		// The task handed its work to kanban cards (#3258); read with the
 		// terminal's mark by a delegated child's wake, never rendered.
 		rs.handoff = rs.handoff || lastTextPart(a.Artifact.Parts) == lib.HandoffCards
+		if n, ok := lib.HandoffFiledOf(a.Artifact.Parts); ok {
+			rs.handoffFiled = n
+		}
 	case lib.ArtifactDelegate:
 		// A request to the gateway, never rendered to chat.
 		rs.sawDelegate = true
@@ -1366,6 +1372,7 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 			// was processed is still on the stream (#3258).
 			if foldHandedOff(task) {
 				rs.handoff = true
+				rs.handoffFiled = foldHandoffFiled(task)
 			}
 			if needDelegate {
 				g.runFoldedDelegate(ctx, rec, rs, taskID, addressee, task)
@@ -1717,7 +1724,7 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 		// A child whose work went to cards ended at its acknowledgement:
 		// the wake waits for the card's report (held_wake.go, #8909).
 		if holdsWake(rec.Key, s.Status.State, toCards) {
-			g.holdWake(rec, ref, s.Status.State, turns, wakeResult, wakeReason, true)
+			g.holdWake(ctx, rec, ref, s.Status.State, turns, wakeResult, wakeReason, true, rs.handoffFiled)
 			return false
 		}
 		if woken, why := g.wakeSession(ctx, rec, ref, s.Status.State, turns, wakeResult, wakeReason, true, toCards); !woken {

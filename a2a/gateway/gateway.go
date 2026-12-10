@@ -271,6 +271,10 @@ type Gateway struct {
 	// reports keeps the notify route's posts into conversations for the
 	// replies under them (reports.go).
 	reports pushedReports
+	// earlyReports keeps a card's report that landed before its child's
+	// terminal was relayed, for the held wake that terminal holds
+	// (held_wake.go, #8909).
+	earlyReports earlyCardReports
 	// planted holds the reports the inject door's eval-only plant route
 	// kept (inject_plant.go), apart from reports so a plant can never evict
 	// a report the notify route kept for a real conversation; a turn naming

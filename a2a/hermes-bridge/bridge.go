@@ -2259,7 +2259,33 @@ func (b *Bridge) publishHandoff(ctx context.Context, run *taskRun, state lib.Tas
 	if state != lib.StateCompleted || a == nil || !a.cardsFiled.Load() || !run.routeRecorded.Load() {
 		return
 	}
-	b.publishArtifactPartsCtx(ctx, run, lib.ArtifactHandoff, lib.Part{Kind: "text", Text: lib.HandoffCards})
+	parts := []lib.Part{{Kind: "text", Text: lib.HandoffCards}}
+	// How many cards the task filed (#8909), so a gateway holding the
+	// delegating session's wake knows how many reports to wait for. One
+	// board read; a read that fails, or finds none, sends the text part
+	// alone, and the gateway waits for the first report instead.
+	if n := b.handoffFiledCards(ctx, a); n > 0 {
+		if data, err := json.Marshal(lib.HandoffFiled{Cards: n}); err == nil {
+			parts = append(parts, lib.Part{Kind: "data", Data: data})
+		}
+	}
+	b.publishArtifactPartsCtx(ctx, run, lib.ArtifactHandoff, parts...)
+}
+
+// handoffFiledCards counts the cards the task's session filed since the
+// task started, from the board (readSessionKanbanCards, the card wait's own
+// read), or 0 when it cannot say: no session, no store, or a read that
+// failed.
+func (b *Bridge) handoffFiledCards(ctx context.Context, a *activityState) int {
+	if a.sessionID == "" || a.startedAt.IsZero() {
+		return 0
+	}
+	cards, err := kanbanCardsReader(b, ctx, a.sessionID, a.startedAt.Unix()-kanbanStartGraceSeconds, nil)
+	if err != nil {
+		b.cfg.Logger.Info("handoff: the board could not be read; the filed-card count is left off", "err", err)
+		return 0
+	}
+	return len(cards)
 }
 
 // publishUsageLocked publishes one finished turn's cost as a part on the

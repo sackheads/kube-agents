@@ -1126,6 +1126,17 @@ func foldHandedOff(task *lib.Task) bool {
 	return art != nil && lastTextPart(art.Parts) == lib.HandoffCards
 }
 
+// foldHandoffFiled is the folded handoff's count of the cards the task
+// filed (lib.HandoffFiled), 0 when it carries none.
+func foldHandoffFiled(task *lib.Task) int {
+	if art := task.Artifact(lib.ArtifactHandoff); art != nil {
+		if n, ok := lib.HandoffFiledOf(art.Parts); ok {
+			return n
+		}
+	}
+	return 0
+}
+
 // cardsPending reports whether a completed task's terminal mark signals that
 // asynchronous kanban cards are still running.
 func cardsPending(state lib.TaskState, terminal chatmsg.Reading) bool {
