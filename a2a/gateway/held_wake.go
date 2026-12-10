@@ -119,12 +119,47 @@ func (g *Gateway) dropHeldWake(rec *SessionRecord, why string) bool {
 	return true
 }
 
-// heldWakeReportMatches reports whether a conversation notify reports on
-// held's child: it names the child (reply_to), or names no task at all,
-// which a chat-thread route may not, where the held wake is the
-// conversation's only one.
-func heldWakeReportMatches(held *HeldWake, replyTo string) bool {
-	return held != nil && (replyTo == "" || replyTo == held.Child)
+// reportMatch is how surely a conversation notify reports on a held wake's
+// child. A report's text is untrusted, and a notify into a conversation is
+// not only the card's: so only a report tied to the child may start a wake
+// that can delegate.
+type reportMatch int
+
+const (
+	// reportNotThisChild: it names another task, or a plan bound to another
+	// chain. It changes nothing.
+	reportNotThisChild reportMatch = iota
+	// reportUntied names no task and a plan bound to no chain: a chat
+	// thread's card report (the bridge records a task id on a console or
+	// inject route only, hermes-bridge routeForWith) on a route that bound
+	// no plan key. It may start the wake, which then may not delegate.
+	reportUntied
+	// reportTied names the child (reply_to, on the console and inject
+	// routes), or a plan key bound to the child's chain (notifyChainIndex).
+	reportTied
+)
+
+// matchHeldWakeReport says how surely a report with replyTo and answerTo
+// reports on rec's held wake.
+func matchHeldWakeReport(rec *SessionRecord, replyTo, answerTo string) reportMatch {
+	held := rec.HeldWake
+	if held == nil {
+		return reportNotThisChild
+	}
+	if replyTo != "" {
+		if replyTo == held.Child {
+			return reportTied
+		}
+		return reportNotThisChild
+	}
+	if i := rec.notifyChainIndex(answerTo); i >= 0 {
+		child, ok := rec.TaskRefFor(held.Child)
+		if ok && rec.Tasks[i].rootID() == child.rootID() {
+			return reportTied
+		}
+		return reportNotThisChild
+	}
+	return reportUntied
 }
 
 // fireHeldWake starts rec's held wake, with the report that settled the plan
@@ -132,7 +167,7 @@ func heldWakeReportMatches(held *HeldWake, replyTo string) bool {
 // rec read fresh; the caller writes the record back. It clears the held wake
 // whatever the outcome, and when no wake starts it announces the chain's end
 // as wakeSession's callers do.
-func (g *Gateway) fireHeldWake(ctx context.Context, rec *SessionRecord, report string, timedOut bool) {
+func (g *Gateway) fireHeldWake(ctx context.Context, rec *SessionRecord, report string, timedOut, tied bool) {
 	held := rec.HeldWake
 	rec.HeldWake = nil
 	if held == nil {
@@ -147,14 +182,14 @@ func (g *Gateway) fireHeldWake(ctx context.Context, rec *SessionRecord, report s
 	if report = strings.TrimSpace(report); report != "" {
 		reports = append(reports, report)
 	}
-	if woken, why := g.startHeldWake(ctx, rec, child, held, reports, timedOut); !woken {
+	if woken, why := g.startHeldWake(ctx, rec, child, held, reports, timedOut, tied); !woken {
 		g.observeChildEnd(rec, child, held.State, TerminalFromExecutor, held.Reason, why)
 	}
 }
 
 // startHeldWake is wakeSession for a held wake: the same refusals, then the
 // held wake's text in place of wakeText's.
-func (g *Gateway) startHeldWake(ctx context.Context, rec *SessionRecord, child TaskRef, held *HeldWake, reports []string, timedOut bool) (bool, string) {
+func (g *Gateway) startHeldWake(ctx context.Context, rec *SessionRecord, child TaskRef, held *HeldWake, reports []string, timedOut, tied bool) (bool, string) {
 	log := g.log.With("child", child.ID, "conversation", rec.Key, "timedOut", timedOut)
 	if child.Canceled {
 		log.Info("no wake: the child was stopped by its requester")
@@ -169,9 +204,11 @@ func (g *Gateway) startHeldWake(ctx context.Context, rec *SessionRecord, child T
 		return false, why
 	}
 	// With the report in, no card report is still to come, so the wake may
-	// delegate as any wake may (#6861). A wake whose hold ran out is still
-	// owed one, so it may not (#2819).
-	mayDelegate := g.wakeMayDelegate(parent, child, timedOut)
+	// delegate as any wake may (#6861), when the report is tied to the
+	// child: an untied one may be another notify's, so its wake may not. A
+	// wake whose hold ran out is still owed a report, so it may not either
+	// (#2819).
+	mayDelegate := tied && g.wakeMayDelegate(parent, child, timedOut)
 	full := wakeNeedsFullAnswer(&parent, held.ResultPosted)
 	text := heldWakeText(child.ID, parent.Request, reports, timedOut, g.heldWakeHold(), full, mayDelegate)
 	var steered TaskRef
@@ -255,9 +292,10 @@ type heldWakeReporter interface {
 
 // CardReport takes a card's report that landed in a conversation (the
 // notifier's reply, after the post). Under the conversation's session lock
-// it reads the record fresh: a report naming the held wake's child, or no
-// task, either starts the wake (answerTo set: the card settled the plan) or
-// is kept for it. The record is written with the revision it was read at
+// it reads the record fresh: a report that may be the held wake's child's
+// (matchHeldWakeReport) either starts the wake (answerTo set: the card
+// settled the plan), with a grant only when the report is tied to the
+// child, or is kept for it. The record is written with the revision it was read at
 // (#8836), so a human turn that dropped the held wake meanwhile wins and
 // this changes nothing.
 func (c gatewayConversations) CardReport(conversation, replyTo, answerTo, text string) {
@@ -277,7 +315,8 @@ func (c gatewayConversations) CardReport(conversation, replyTo, answerTo, text s
 		}
 		return
 	}
-	if !heldWakeReportMatches(rec.HeldWake, replyTo) {
+	match := matchHeldWakeReport(rec, replyTo, answerTo)
+	if match == reportNotThisChild {
 		return
 	}
 	if answerTo == "" {
@@ -285,7 +324,7 @@ func (c gatewayConversations) CardReport(conversation, replyTo, answerTo, text s
 			return
 		}
 	} else {
-		g.fireHeldWake(ctx, rec, text, false)
+		g.fireHeldWake(ctx, rec, text, false, match == reportTied)
 	}
 	if err := g.reg.Put(ctx, rec); err != nil {
 		g.log.Error("card report: session record write failed; the held wake is unchanged on the record", "conversation", conversation, "err", err)
@@ -308,7 +347,7 @@ func (g *Gateway) expireHeldWake(ctx context.Context, rec *SessionRecord) {
 	if err != nil || fresh == nil || fresh.HeldWake == nil || time.Now().Before(fresh.HeldWake.Until) {
 		return
 	}
-	g.fireHeldWake(ctx, fresh, "", true)
+	g.fireHeldWake(ctx, fresh, "", true, false)
 	if err := g.reg.Put(ctx, fresh); err != nil {
 		g.log.Error("held wake: session record write failed after its hold ran out", "conversation", fresh.Key, "err", err)
 	}

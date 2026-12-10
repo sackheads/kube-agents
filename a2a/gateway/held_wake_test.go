@@ -324,3 +324,92 @@ func TestTheNotifierHandsALandedCardReportToTheHeldWake(t *testing.T) {
 		t.Fatalf("card report = %q, want %q", got[0], want)
 	}
 }
+
+// wakeGrant is whether a started wake's via carries the delegate grant.
+func wakeGrant(t *testing.T, wake *lib.Envelope) bool {
+	t.Helper()
+	var auth Authority
+	if err := json.Unmarshal(wake.Authority, &auth); err != nil {
+		t.Fatal(err)
+	}
+	if auth.Via == nil {
+		t.Fatal("the wake carries no via")
+	}
+	return auth.Via.Delegate
+}
+
+// A report naming no task, with a plan key bound to no chain, may be another
+// notify's: it starts the wake, which may not delegate.
+func TestAnUntiedReportStartsTheWakeWithNoGrant(t *testing.T) {
+	t.Parallel()
+	r, spawn := startRigWithSpawner(t)
+	conv := "slack:C1/t-held-untied"
+	child := heldChild(t, r, spawn, conv)
+	ctx := context.Background()
+	rec, _ := r.g.reg.Get(ctx, conv)
+	if got := matchHeldWakeReport(rec, "", "plan-unbound"); got != reportUntied {
+		t.Fatalf("match = %v, want untied", got)
+	}
+	deliverCardReport(r, conv, "", "plan-unbound", "a report naming no task")
+	waitFor(t, "wake spawn", func() bool { return len(spawn.calls()) == 2 })
+	wake := r.awaitTask(t, spawn.calls()[1].Session)
+	if wakeGrant(t, wake) || !strings.HasSuffix(envText(t, wake), wakeNoDelegate) {
+		t.Fatalf("an untied report's wake may delegate: %q", envText(t, wake))
+	}
+	_ = child
+}
+
+// A report naming no task whose plan key is bound to the child's chain is
+// tied to it, as a chat thread's card report is once its plan was marked.
+func TestAReportWhosePlanIsBoundToTheChildsChainIsTied(t *testing.T) {
+	t.Parallel()
+	r, spawn := startRigWithSpawner(t)
+	conv := "slack:C1/t-held-bound"
+	child := heldChild(t, r, spawn, conv)
+	ctx := context.Background()
+	rec, _ := r.g.reg.Get(ctx, conv)
+	ref, ok := rec.TaskRefFor(child.TaskID)
+	if !ok {
+		t.Fatal("no child entry")
+	}
+	for i := range rec.Tasks {
+		if rec.Tasks[i].ID == ref.rootID() {
+			rec.Tasks[i].NotifyKeys = append(rec.Tasks[i].NotifyKeys, "plan-bound")
+		}
+	}
+	if err := r.g.reg.Put(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	rec, _ = r.g.reg.Get(ctx, conv)
+	if got := matchHeldWakeReport(rec, "", "plan-bound"); got != reportTied {
+		t.Fatalf("match = %v, want tied", got)
+	}
+}
+
+// A report naming another task, or a plan bound to another chain, changes
+// nothing.
+func TestAReportOnAnotherChainChangesNothing(t *testing.T) {
+	t.Parallel()
+	rec := &SessionRecord{
+		HeldWake: &HeldWake{Child: "task-child"},
+		Tasks: []TaskRef{
+			{ID: "task-root"},
+			{ID: "task-child", ParentTaskID: "task-root", RootTaskID: "task-root"},
+			{ID: "task-other", NotifyKeys: []string{"plan-other"}},
+		},
+	}
+	for name, args := range map[string][2]string{
+		"another task":                  {"task-other", "plan-1"},
+		"a plan bound to another chain": {"", "plan-other"},
+	} {
+		if got := matchHeldWakeReport(rec, args[0], args[1]); got != reportNotThisChild {
+			t.Errorf("%s: match = %v, want not this child", name, got)
+		}
+	}
+	if got := matchHeldWakeReport(rec, "task-child", "plan-x"); got != reportTied {
+		t.Errorf("the child's own report: match = %v, want tied", got)
+	}
+	if got := matchHeldWakeReport(&SessionRecord{}, "task-child", "plan-x"); got != reportNotThisChild {
+		t.Errorf("no held wake: match = %v", got)
+	}
+}
