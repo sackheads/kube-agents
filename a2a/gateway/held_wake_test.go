@@ -112,10 +112,13 @@ func TestAHumanTurnDropsTheHeldWakeAndALaterReportStartsNothing(t *testing.T) {
 
 	sessionRigTurn(r, conv, "h-next", "never mind, what about prod?")
 	waitForRecord(t, r, conv, "the held wake dropped", func(rec *SessionRecord) bool { return rec.HeldWake == nil })
-	calls := len(spawn.calls())
+	// The human turn starts its own task; wait for that spawn, so the count
+	// below is the report's alone.
+	waitFor(t, "the human turn's spawn", func() bool { return len(spawn.calls()) == 2 })
 	deliverCardReport(r, conv, child.TaskID, "plan-1", "the late report")
-	if n := len(spawn.calls()); n != calls {
-		t.Fatalf("spawns went %d -> %d on a report after a human turn dropped the wake", calls, n)
+	time.Sleep(200 * time.Millisecond)
+	if n := len(spawn.calls()); n != 2 {
+		t.Fatalf("spawns went 2 -> %d on a report after a human turn dropped the wake", n)
 	}
 	for _, task := range spawn.calls() {
 		if env := r.awaitTask(t, task.Session); strings.Contains(envText(t, env), "the late report") {
