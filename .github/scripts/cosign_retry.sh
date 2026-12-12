@@ -12,11 +12,11 @@
 # Only cosign's own error lines are read, with every image reference among the
 # wrapped command's arguments, and any bracketed one (a bracketed span holding
 # a / or @), taken out first, so an image name can't decide it. A retry needs
-# a transient shape on them: an HTTP 5xx, a reset connection, a timeout, an
-# unexpected EOF, an HTML or other non-JSON body, or cosign's HTTP client
-# giving up after its own retries (it retries only a 5xx, a 429 or a
-# connection error). A 501 is not transient and is not retried, and neither is
-# a 429: the 4xx check below refuses it first. An error line naming
+# a transient shape on them: an HTTP 5xx (also bracketed, [502]), a reset
+# connection, a timeout, an unexpected EOF, an HTML or other non-JSON body, or
+# cosign's HTTP client giving up after its own retries (it retries only a 5xx,
+# a 429 or a connection error). A 501 is not transient and is not retried, and
+# neither is a 429: the 4xx check below refuses it first. An error line naming
 # authentication, permission, a 4xx status or verification is never retried,
 # even with a transient shape next to it, and neither is any failure matching
 # neither list. Those exit at once with cosign's own status, as does the third
@@ -39,9 +39,11 @@ readonly BASE_DELAY_SECONDS="${COSIGN_RETRY_BASE_DELAY_SECONDS:-15}"
 # cosign's error lines: "Error: ..." and "error during command execution: ...".
 readonly ERROR_LINE_PATTERN='^(Error: |error during command execution: )'
 # Never retried. Checked first, so a 401 or 403 sent as an HTML page stays
-# refused.
+# refused. OIDC and token cover keyless signing's identity token too: a 5xx or
+# timeout fetching it from GitHub is deliberately not retried, so a no-retry
+# on "getting OIDC token: ... 503" is this choice, not a missed shape.
 readonly PERMANENT_PATTERN='status (code )?4[0-9][0-9]|\[4[0-9][0-9]\]|UNAUTHORIZED|DENIED|[Uu]nauthori[sz]ed|[Ff]orbidden|[Pp]ermission|[Aa]uthenticat|[Vv]erif|OIDC|oidc|[Tt]oken'
-readonly TRANSIENT_PATTERN='status (code )?5(0[02-9]|[1-9][0-9])|5(0[02-9]|[1-9][0-9]) (Internal Server Error|Server Error|Bad Gateway|Service Unavailable|Gateway Timeout)|connection reset|i/o timeout|TLS handshake timeout|context deadline exceeded|Client\.Timeout|unexpected EOF|<html|<!DOCTYPE|invalid character .<. looking for beginning of value'
+readonly TRANSIENT_PATTERN='status (code )?5(0[02-9]|[1-9][0-9])|\[5(0[02-9]|[1-9][0-9])\]|5(0[02-9]|[1-9][0-9]) (Internal Server Error|Server Error|Bad Gateway|Service Unavailable|Gateway Timeout)|connection reset|i/o timeout|TLS handshake timeout|context deadline exceeded|Client\.Timeout|unexpected EOF|<html|<!DOCTYPE|invalid character .<. looking for beginning of value'
 # cosign's HTTP client giving up on its own retries, which only a transient
 # error earns. Read after the shapes above, so the reason names the status when
 # the line has one, and only when the line names no status: one the shapes

@@ -45,6 +45,7 @@ _FORBIDDEN_HTML = _REKOR + "status 403: <html><head><title>403 Forbidden</title>
 _VERIFY = "verifying SCT: no matching signatures"
 _OIDC = "getting OIDC token: fetching ambient OIDC credentials: status 503"
 _OPENAPI_403 = "[POST /api/v1/log/entries][403] createLogEntryDefault: invalid character '<' looking for beginning of value"
+_OPENAPI_500 = "[POST /api/v1/log/entries][500] createLogEntryDefault  &{Code:500 Message:error}"
 _REKOR_501 = _REKOR + "status 501: not implemented"
 _REKOR_429 = _REKOR + "status 429: too many requests"
 _OTHER = "accessing entity: GET https://us-docker.pkg.dev/v2/x/manifests/sha256:ab: MANIFEST_UNKNOWN"
@@ -117,6 +118,7 @@ class CosignRetryTest(unittest.TestCase):
             ("HTML body with no status", _HTML_BODY),
             ("client gave up, no status", _GAVE_UP),
             ("doctype body with no status", _DOCTYPE_BODY),
+            ("bracketed 500 from the Rekor client", _OPENAPI_500),
         ]:
             with self.subTest(name):
                 result, calls = self.run_script([f"1 {_PREFIX}{error}", "0 ok"])
