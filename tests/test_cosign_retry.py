@@ -44,6 +44,9 @@ _UNAUTHORIZED = "PUT https://us-docker.pkg.dev/v2/x/manifests/sha256-ab.sig: UNA
 _FORBIDDEN_HTML = _REKOR + "status 403: <html><head><title>403 Forbidden</title>"
 _VERIFY = "verifying SCT: no matching signatures"
 _OIDC = "getting OIDC token: fetching ambient OIDC credentials: status 503"
+_OPENAPI_403 = "[POST /api/v1/log/entries][403] createLogEntryForbidden: invalid character '<' looking for beginning of value"
+_REKOR_501 = _REKOR + "status 501: not implemented"
+_REKOR_429 = _REKOR + "status 429: too many requests"
 _OTHER = "accessing entity: GET https://us-docker.pkg.dev/v2/x/manifests/sha256:ab: MANIFEST_UNKNOWN"
 _WARNING = "::warning title=cosign retried::"
 
@@ -145,6 +148,9 @@ class CosignRetryTest(unittest.TestCase):
             ("403 as an HTML page", _FORBIDDEN_HTML),
             ("verification", _VERIFY),
             ("OIDC token with a 503", _OIDC),
+            ("403 in a bracketed client error", _OPENAPI_403),
+            ("501 not implemented", _REKOR_501),
+            ("429, refused as a 4xx", _REKOR_429),
         ]:
             with self.subTest(name):
                 result, calls = self.run_script([f"1 {_PREFIX}{error}", "0 ok"])

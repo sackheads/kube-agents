@@ -9,18 +9,19 @@
 # 2026-12-12 (an HTML 502 page from Rekor), and the images after the failed one
 # were never signed.
 #
-# Only cosign's own error lines are read, with every image reference among
-# the wrapped command's arguments, and any bracketed one, taken out first, so
-# an image name can't decide it. A retry needs a transient shape on them: an HTTP 5xx, a reset
-# connection, a timeout, an unexpected EOF, an HTML or other non-JSON body,
-# or cosign's HTTP client giving up after its own retries (it retries only a
-# 5xx, a 429 or a connection error, so a 4xx never reaches that message).
-# An error line naming authentication, permission, a 4xx status or
-# verification is never retried, even with a transient shape next to it, and
-# neither is any failure matching neither list. Those exit at once with cosign's
-# own status, as does the third failure. Each retry is a workflow warning
-# naming the attempt and the reason, so a run that needed one shows it in the
-# run summary.
+# Only cosign's own error lines are read, with every image reference among the
+# wrapped command's arguments, and any bracketed one (a bracketed span holding
+# a / or @), taken out first, so an image name can't decide it. A retry needs
+# a transient shape on them: an HTTP 5xx, a reset connection, a timeout, an
+# unexpected EOF, an HTML or other non-JSON body, or cosign's HTTP client
+# giving up after its own retries (it retries only a 5xx, a 429 or a
+# connection error). A 501 is not transient and is not retried, and neither is
+# a 429: the 4xx check below refuses it first. An error line naming
+# authentication, permission, a 4xx status or verification is never retried,
+# even with a transient shape next to it, and neither is any failure matching
+# neither list. Those exit at once with cosign's own status, as does the third
+# failure. Each retry is a workflow warning naming the attempt and the reason,
+# so a run that needed one shows it in the run summary.
 #
 # A retry runs the whole command again. If the first attempt wrote its
 # transparency log entry and then failed (a 5xx sent after the write, or the
@@ -40,10 +41,11 @@ readonly ERROR_LINE_PATTERN='^(Error: |error during command execution: )'
 # Never retried. Checked first, so a 401 or 403 sent as an HTML page stays
 # refused.
 readonly PERMANENT_PATTERN='status (code )?4[0-9][0-9]|UNAUTHORIZED|DENIED|[Uu]nauthori[sz]ed|[Ff]orbidden|[Pp]ermission|[Aa]uthenticat|[Vv]erif|OIDC|oidc|[Tt]oken'
-readonly TRANSIENT_PATTERN='status (code )?5[0-9][0-9]|5[0-9][0-9] (Internal Server Error|Server Error|Bad Gateway|Service Unavailable|Gateway Timeout)|connection reset|i/o timeout|TLS handshake timeout|context deadline exceeded|Client\.Timeout|unexpected EOF|<html|<!DOCTYPE|invalid character .<. looking for beginning of value'
+readonly TRANSIENT_PATTERN='status (code )?5(0[02-9]|[1-9][0-9])|5(0[02-9]|[1-9][0-9]) (Internal Server Error|Server Error|Bad Gateway|Service Unavailable|Gateway Timeout)|connection reset|i/o timeout|TLS handshake timeout|context deadline exceeded|Client\.Timeout|unexpected EOF|<html|<!DOCTYPE|invalid character .<. looking for beginning of value'
 # cosign's HTTP client giving up on its own retries, which only a transient
 # error earns. Read after the shapes above, so the reason names the status when
-# the line has one.
+# the line has one, and only when the line names no status: one the shapes
+# above didn't take (a 501) is not retried for it.
 readonly GAVE_UP_PATTERN='giving up after [0-9]+ attempt\(s\)'
 
 if [[ $# -lt 1 || "$1" != "cosign" ]]; then
@@ -58,7 +60,7 @@ transient_reason() {
   local errors arg
   errors=$(grep -E "$ERROR_LINE_PATTERN" "$output_file" || true)
   [[ -n "$errors" ]] || return 0
-  errors=$(sed -E 's/\[[^]]*\]//g' <<<"$errors")
+  errors=$(sed -E 's/\[[^]]*[/@][^]]*\]//g' <<<"$errors")
   for arg in "$@"; do
     if [[ "$arg" == */* ]]; then
       errors=${errors//"$arg"/}
@@ -69,7 +71,7 @@ transient_reason() {
   fi
   local reason
   reason=$(grep -oE "$TRANSIENT_PATTERN" <<<"$errors" | head -n 1 || true)
-  if [[ -z "$reason" ]]; then
+  if [[ -z "$reason" ]] && ! grep -qE 'status (code )?[0-9]{3}' <<<"$errors"; then
     reason=$(grep -oE "$GAVE_UP_PATTERN" <<<"$errors" | head -n 1 || true)
   fi
   printf '%s' "$reason"
