@@ -32,6 +32,12 @@ _REKOR_HTML_502 = _REKOR + "status 502: <html><head>\\n<title>502 Server Error</
 _RESET = 'Post "https://fulcio.sigstore.dev/api/v2/signingCert": read tcp 10.1.0.4:443: connection reset by peer'
 _TIMEOUT = 'Post "https://rekor.sigstore.dev/api/v1/log/entries": dial tcp: i/o timeout'
 _NON_JSON = "error decoding response: invalid character '<' looking for beginning of value"
+# cosign 2.6's blob signing against a Rekor answering 502, as it printed it:
+# its HTTP client gave up on its own retries and names no status.
+_GAVE_UP = (
+    'Post "http://127.0.0.1:18502/api/v1/log/entries": '
+    "POST http://127.0.0.1:18502/api/v1/log/entries giving up after 4 attempt(s)"
+)
 _HTML_BODY = "unexpected response body: <html><body>try again later</body></html>"
 _DOCTYPE_BODY = "unexpected response body: <!DOCTYPE html>"
 _UNAUTHORIZED = "PUT https://us-docker.pkg.dev/v2/x/manifests/sha256-ab.sig: UNAUTHORIZED: authentication failed"
@@ -106,6 +112,7 @@ class CosignRetryTest(unittest.TestCase):
             ("timeout", _TIMEOUT),
             ("non-JSON body", _NON_JSON),
             ("HTML body with no status", _HTML_BODY),
+            ("client gave up, no status", _GAVE_UP),
             ("doctype body with no status", _DOCTYPE_BODY),
         ]:
             with self.subTest(name):

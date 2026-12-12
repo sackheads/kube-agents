@@ -12,7 +12,9 @@
 # Only cosign's own error lines are read, with every image reference among
 # the wrapped command's arguments, and any bracketed one, taken out first, so
 # an image name can't decide it. A retry needs a transient shape on them: an HTTP 5xx, a reset
-# connection, a timeout, an unexpected EOF, or an HTML or other non-JSON body.
+# connection, a timeout, an unexpected EOF, an HTML or other non-JSON body,
+# or cosign's HTTP client giving up after its own retries (it retries only a
+# 5xx, a 429 or a connection error, so a 4xx never reaches that message).
 # An error line naming authentication, permission, a 4xx status or
 # verification is never retried, even with a transient shape next to it, and
 # neither is any failure matching neither list. Those exit at once with cosign's
@@ -39,6 +41,10 @@ readonly ERROR_LINE_PATTERN='^(Error: |error during command execution: )'
 # refused.
 readonly PERMANENT_PATTERN='status (code )?4[0-9][0-9]|UNAUTHORIZED|DENIED|[Uu]nauthori[sz]ed|[Ff]orbidden|[Pp]ermission|[Aa]uthenticat|[Vv]erif|OIDC|oidc|[Tt]oken'
 readonly TRANSIENT_PATTERN='status (code )?5[0-9][0-9]|5[0-9][0-9] (Internal Server Error|Server Error|Bad Gateway|Service Unavailable|Gateway Timeout)|connection reset|i/o timeout|TLS handshake timeout|context deadline exceeded|Client\.Timeout|unexpected EOF|<html|<!DOCTYPE|invalid character .<. looking for beginning of value'
+# cosign's HTTP client giving up on its own retries, which only a transient
+# error earns. Read after the shapes above, so the reason names the status when
+# the line has one.
+readonly GAVE_UP_PATTERN='giving up after [0-9]+ attempt\(s\)'
 
 if [[ $# -lt 1 || "$1" != "cosign" ]]; then
   echo "usage: $0 cosign <arguments...>" >&2
@@ -61,7 +67,12 @@ transient_reason() {
   if grep -qE "$PERMANENT_PATTERN" <<<"$errors"; then
     return 0
   fi
-  grep -oE "$TRANSIENT_PATTERN" <<<"$errors" | head -n 1 || true
+  local reason
+  reason=$(grep -oE "$TRANSIENT_PATTERN" <<<"$errors" | head -n 1 || true)
+  if [[ -z "$reason" ]]; then
+    reason=$(grep -oE "$GAVE_UP_PATTERN" <<<"$errors" | head -n 1 || true)
+  fi
+  printf '%s' "$reason"
 }
 
 output_file=$(mktemp)
