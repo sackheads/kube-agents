@@ -40,7 +40,7 @@ readonly BASE_DELAY_SECONDS="${COSIGN_RETRY_BASE_DELAY_SECONDS:-15}"
 readonly ERROR_LINE_PATTERN='^(Error: |error during command execution: )'
 # Never retried. Checked first, so a 401 or 403 sent as an HTML page stays
 # refused.
-readonly PERMANENT_PATTERN='status (code )?4[0-9][0-9]|UNAUTHORIZED|DENIED|[Uu]nauthori[sz]ed|[Ff]orbidden|[Pp]ermission|[Aa]uthenticat|[Vv]erif|OIDC|oidc|[Tt]oken'
+readonly PERMANENT_PATTERN='status (code )?4[0-9][0-9]|\[4[0-9][0-9]\]|UNAUTHORIZED|DENIED|[Uu]nauthori[sz]ed|[Ff]orbidden|[Pp]ermission|[Aa]uthenticat|[Vv]erif|OIDC|oidc|[Tt]oken'
 readonly TRANSIENT_PATTERN='status (code )?5(0[02-9]|[1-9][0-9])|5(0[02-9]|[1-9][0-9]) (Internal Server Error|Server Error|Bad Gateway|Service Unavailable|Gateway Timeout)|connection reset|i/o timeout|TLS handshake timeout|context deadline exceeded|Client\.Timeout|unexpected EOF|<html|<!DOCTYPE|invalid character .<. looking for beginning of value'
 # cosign's HTTP client giving up on its own retries, which only a transient
 # error earns. Read after the shapes above, so the reason names the status when
