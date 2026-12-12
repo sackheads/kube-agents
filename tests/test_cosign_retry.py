@@ -32,6 +32,8 @@ _REKOR_HTML_502 = _REKOR + "status 502: <html><head>\\n<title>502 Server Error</
 _RESET = 'Post "https://fulcio.sigstore.dev/api/v2/signingCert": read tcp 10.1.0.4:443: connection reset by peer'
 _TIMEOUT = 'Post "https://rekor.sigstore.dev/api/v1/log/entries": dial tcp: i/o timeout'
 _NON_JSON = "error decoding response: invalid character '<' looking for beginning of value"
+_HTML_BODY = "unexpected response body: <html><body>try again later</body></html>"
+_DOCTYPE_BODY = "unexpected response body: <!DOCTYPE html>"
 _UNAUTHORIZED = "PUT https://us-docker.pkg.dev/v2/x/manifests/sha256-ab.sig: UNAUTHORIZED: authentication failed"
 _FORBIDDEN_HTML = _REKOR + "status 403: <html><head><title>403 Forbidden</title>"
 _VERIFY = "verifying SCT: no matching signatures"
@@ -103,6 +105,8 @@ class CosignRetryTest(unittest.TestCase):
             ("connection reset", _RESET),
             ("timeout", _TIMEOUT),
             ("non-JSON body", _NON_JSON),
+            ("HTML body with no status", _HTML_BODY),
+            ("doctype body with no status", _DOCTYPE_BODY),
         ]:
             with self.subTest(name):
                 result, calls = self.run_script([f"1 {_PREFIX}{error}", "0 ok"])
@@ -153,6 +157,17 @@ class CosignRetryTest(unittest.TestCase):
         result, calls = self.run_script(
             [f"1 signing [{ref}]: {_REKOR_500} for {ref}", "0 ok"],
             args=("cosign", "sign", "--yes", ref),
+        )
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(len(calls), 2)
+
+    def test_a_resolved_reference_in_brackets_does_not_decide_it(self):
+        # Signed by tag, cosign names the digest it resolved in brackets, which
+        # is not among the arguments.
+        tag_ref = "us-docker.pkg.dev/p/r/a2a-verifier:abc123"
+        result, calls = self.run_script(
+            [f"1 signing [us-docker.pkg.dev/p/r/a2a-verifier@sha256:ab12]: {_REKOR_500}", "0 ok"],
+            args=("cosign", "sign", "--yes", tag_ref),
         )
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(len(calls), 2)
