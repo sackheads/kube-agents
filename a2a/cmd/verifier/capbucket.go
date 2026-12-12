@@ -82,10 +82,16 @@ func capBucketDrift(cfg jetstream.StreamConfig) []string {
 // A check that cannot read the config leaves everything as it stands. Until
 // one check has read it, the guard refuses every read and readiness is
 // false, as while drifted.
+//
+// The sequences only mean anything within one bucket. A check that finds the
+// bucket recreated (its creation time changed, or its last sequence below
+// the last clean one) starts the record again: the earlier windows are
+// dropped, and drift found in the new bucket covers it from revision 1.
 type driftGuard struct {
 	mu        sync.Mutex
 	checked   bool
 	drifted   bool
+	created   time.Time
 	lastClean uint64
 	openFrom  uint64
 	windows   [][2]uint64
@@ -122,12 +128,20 @@ func (g *driftGuard) refuses(revision uint64) bool {
 	return false
 }
 
-// observe records one check's verdict over a bucket whose last sequence is
-// lastSeq, and reports whether the verdict changed.
-func (g *driftGuard) observe(drifted bool, lastSeq uint64) (changed bool) {
+// observe records one check's verdict over a bucket created at created
+// (zero when unknown) whose last sequence is lastSeq, and reports whether the
+// verdict changed.
+func (g *driftGuard) observe(drifted bool, lastSeq uint64, created time.Time) (changed bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.checked = true
+	recreated := g.checked && (lastSeq < g.lastClean || (!g.created.IsZero() && !created.IsZero() && !created.Equal(g.created)))
+	g.checked, g.created = true, created
+	if recreated {
+		g.windows, g.lastClean = nil, 0
+		if g.drifted {
+			g.openFrom = 1
+		}
+	}
 	switch {
 	case drifted && !g.drifted:
 		g.drifted, g.openFrom = true, g.lastClean+1
@@ -169,7 +183,7 @@ func (g *driftGuard) check(ctx context.Context, log *slog.Logger, js jetstream.J
 	}
 	info := s.CachedInfo()
 	drift := capBucketDrift(info.Config)
-	if !g.observe(len(drift) != 0, info.State.LastSeq) {
+	if !g.observe(len(drift) != 0, info.State.LastSeq, info.Created) {
 		return
 	}
 	if len(drift) != 0 {

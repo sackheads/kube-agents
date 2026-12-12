@@ -476,7 +476,9 @@ So the verifier accepts only a minter's write, and reports any such route:
   one value per key, the byte floor, no subject transform, source, mirror or republish, not sealed) it refuses every
   capability and reports unready. Both clear when the setting is back. Entries written from the last
   clean check to the one that finds the settings back stay refused, since a subject transform
-  leaves no mark on them. That record is in memory, so a verifier that restarts loses it.
+  leaves no mark on them. That record is in memory, so a verifier that restarts loses it, and it
+  belongs to one bucket: a recreated bucket starts it again, and drift found in the new bucket covers
+  it from revision 1.
 - **Reported.** `A2ACapBucketHealthy` turns `False` with `UnprovisionedRoute` when the bus's stream
   report shows the bucket sourcing, mirroring, rewriting subjects or republishing, or another stream republishing onto
   its subjects or mirroring or sourcing from the bucket.
