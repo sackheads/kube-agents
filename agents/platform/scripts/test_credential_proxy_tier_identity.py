@@ -338,3 +338,31 @@ class ProbeListenerTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StartTierIdentityTest(unittest.TestCase):
+    """main()'s wiring: the minter on the executor, the probe on the handler, and no start without a namespace."""
+
+    def setUp(self):
+        self.addCleanup(setattr, CredentialProxyHandler, "tier_probe", CredentialProxyHandler.tier_probe)
+        temp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, temp, True)
+        self.executor = CommandExecutor(timeout_seconds=5, max_output_bytes=1024, state_dir=temp, scoped_pool=None)
+        self.tiers = tier_permissions.TierPermissions("")
+
+    def test_no_namespace_refuses_to_start(self):
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {credential_proxy.PLATFORM_NAMESPACE_ENV: ""}), self.assertRaises(ValueError):
+            credential_proxy.start_tier_identity(self.executor, self.tiers)
+        self.assertIsNone(self.executor.tier_minter)
+
+    def test_a_namespace_arms_the_minter_and_starts_the_probe(self):
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {credential_proxy.PLATFORM_NAMESPACE_ENV: "kubeagents-system"}), \
+                mock.patch.object(tier_identity.Prober, "start") as start:
+            credential_proxy.start_tier_identity(self.executor, self.tiers)
+        self.assertEqual("kubeagents-system", self.executor.tier_minter.agent_namespace)
+        self.assertIsInstance(CredentialProxyHandler.tier_probe, tier_identity.Prober)
+        start.assert_called_once()
