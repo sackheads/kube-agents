@@ -592,7 +592,7 @@
         "file": "kube-proxy/taskgate/tierrule.go",
         "symbol": "ReasonTierPermissions k8sapiproxy.RejectionReason = \"caller.tier-permissions\"",
         "corresponds": "different-mechanism",
-        "how": "The gate holds each request to the tier's rules by verb, group, resource and name. The broker sees only a kubectl command line, so it refuses such a tier's kubectl outright."
+        "how": "The gate holds each request to the tier's rules by verb, group, resource and name. The broker sees only a kubectl command line, so it refuses such a tier's kubectl outright, unless tier identity is on, when it runs it as the tier's own ServiceAccount (tier_identity.py) and the target's API server enforces the rules."
       }
     }
   ],
