@@ -17552,6 +17552,9 @@ class CommandExecutor:
                 " and the broker doesn't fall back to its own identity"
             )
         tier, task = call
+        # Before get-credentials, as the pool refuses before it: a tier the
+        # broker would refuse never costs a live call to GKE.
+        self.tier_minter.expected_hash(target.context_name, tier)
         managed = self._ensure_managed_kubeconfig(target)
         text = managed.read_text(encoding="utf-8")
         try:
@@ -17560,7 +17563,12 @@ class CommandExecutor:
             raise tier_identity.Refusal(
                 f"tier identity refused cluster {target.context_name} tier {tier!r}: {exc}"
             ) from None
-        token = self.tier_minter.token_for(target.context_name, tier, endpoint, task=str(task or ""))
+        # A token that outlives the longest command this broker runs, as far as
+        # TokenRequest's ten minutes allow, so a long kubectl doesn't lose its
+        # credential partway through.
+        token = self.tier_minter.token_for(
+            target.context_name, tier, endpoint, task=str(task or ""), min_remaining=self.timeout_seconds + 30
+        )
         document = tier_identity.kubeconfig_with_tier_token(text, token)
         path = self.kubeconfig_dir / f"{target.context_name}.tier-{tier}.yaml"
         scratch = self.kubeconfig_dir / f".tier-{uuid.uuid4().hex}.yaml"
@@ -17616,7 +17624,7 @@ class CommandExecutor:
         target = self._ambient_target()
         if target is None:
             raise scoped_sa_pool.PoolRefusal(
-                "the scoped service account pool is armed and this request names no"
+                "the scoped service account pool or tier identity is on and this request names no"
                 " cluster; the sidecar's own kubeconfig does not identify a GKE"
                 " cluster either, so there is no scope to select an account for"
             )
@@ -26731,12 +26739,22 @@ def start_tier_identity(executor: CommandExecutor, tiers: tier_permissions.TierP
         return target.context_name, tier_identity.endpoint_from_kubeconfig(managed.read_text(encoding="utf-8"))
 
     host = executor._ambient_target()
-    prober = tier_identity.Prober(
-        minter,
-        tiers,
-        tier_identity.clusters_from_env((host.project, host.location, host.cluster) if host is not None else None),
-        endpoint_for,
-    )
+    listed = tier_identity.clusters_from_env((host.project, host.location, host.cluster) if host is not None else None)
+
+    def clusters() -> tuple[list[tuple[str, str, str]], str]:
+        # A cluster the install excludes is never reached, so it isn't probed
+        # either, the host cluster included.
+        triples, note = listed()
+        kept = []
+        for triple in triples:
+            try:
+                executor._refuse_excluded(ClusterTarget(*triple))
+            except scope_exclude.ExcludedCluster:
+                continue
+            kept.append(triple)
+        return kept, note
+
+    prober = tier_identity.Prober(minter, tiers, clusters, endpoint_for)
     CredentialProxyHandler.tier_probe = prober
     prober.start()
     LOGGER.info(

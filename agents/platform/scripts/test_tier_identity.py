@@ -175,6 +175,63 @@ class TierMinterTest(unittest.TestCase):
         self.assertEqual("other", self.minter.token_for(CLUSTER, "sre", ENDPOINT))
         self.assertEqual(TOKEN, self.minter.token_for(CLUSTER, "read", ENDPOINT))
 
+    def test_a_token_is_served_only_with_the_life_asked_for(self):
+        self.minter.token_for(CLUSTER, "read", ENDPOINT)
+        self.cluster.calls.clear()
+        self.clock.now += 200
+        self.minter.token_for(CLUSTER, "read", ENDPOINT, min_remaining=330)
+        self.assertEqual([], self.cluster.calls, "400 s left covers 330")
+        self.clock.now += 100
+        self.minter.token_for(CLUSTER, "read", ENDPOINT, min_remaining=330)
+        self.assertEqual(3, len(self.cluster.calls), "300 s left doesn't")
+        self.cluster.calls.clear()
+        # Never more than a fresh token has: a command longer than that gets a fresh one.
+        self.minter.token_for(CLUSTER, "read", ENDPOINT, min_remaining=10_000)
+        self.assertEqual([], self.cluster.calls)
+
+    def test_a_cluster_that_hangs_holds_up_only_its_own_tier(self):
+        import threading
+
+        self.minter.token_for(CLUSTER, "read", ENDPOINT)
+        entered, release = threading.Event(), threading.Event()
+        original = self.cluster.__call__
+
+        def transport(method, url, *args):
+            if "c-dead" in url:
+                entered.set()
+                release.wait(5)
+                raise OSError("timed out")
+            return original(method, url, *args)
+
+        self.minter._transport = transport
+        dead = tier_identity.Endpoint("https://c-dead", ENDPOINT.ca_pem)
+        worker = threading.Thread(
+            target=lambda: self.assertRaises(tier_identity.Refusal, self.minter.token_for, "gke_p_l_dead", "read", dead)
+        )
+        worker.start()
+        self.assertTrue(entered.wait(5))
+        try:
+            # A cached token for another cluster is served while the dead one holds its lock.
+            served = []
+
+            def others():
+                served.append(self.minter.token_for(CLUSTER, "read", ENDPOINT))  # cached
+                served.append(self.minter.token_for("gke_p_l_c2", "read", ENDPOINT))  # minted now
+
+            other = threading.Thread(target=others)
+            other.start()
+            other.join(2)
+            self.assertEqual([TOKEN, TOKEN], served, "another cluster waited on the dead cluster's network call")
+        finally:
+            release.set()
+            worker.join(5)
+
+    def test_expected_hash_refuses_without_a_call(self):
+        self.assertEqual(HASH, self.minter.expected_hash(CLUSTER, "read"))
+        with self.assertRaises(tier_identity.Refusal):
+            self.minter.expected_hash(CLUSTER, "oncall")
+        self.assertEqual([], self.cluster.calls)
+
     # -- fail closed ----------------------------------------------------------
 
     def test_a_tier_with_no_permissions_is_refused_before_any_call(self):
@@ -290,11 +347,44 @@ class HelpersTest(unittest.TestCase):
         for broken in (
             text.replace("https://", "http://"),
             text.replace(f"certificate-authority-data: {ca}", "insecure-skip-tls-verify: true"),
+            text.replace(f"certificate-authority-data: {ca}", "certificate-authority-data: 7"),
             text.replace("current-context: c", "current-context: other"),
             "[]",
         ):
             with self.subTest(broken=broken[:40]), self.assertRaises(ValueError):
                 tier_identity.endpoint_from_kubeconfig(broken)
+
+    def test_a_dns_endpoint_has_no_ca_and_uses_the_system_trust_store(self):
+        text = (
+            "apiVersion: v1\ncurrent-context: c\n"
+            "contexts: [{name: c, context: {cluster: k, user: u}}]\n"
+            "clusters: [{name: k, cluster: {server: 'https://gke-0123abcd.us-east4.gke.goog'}}]\n"
+            "users: [{name: u, user: {exec: {command: gke-gcloud-auth-plugin}}}]\n"
+        )
+        self.assertEqual(
+            tier_identity.Endpoint("https://gke-0123abcd.us-east4.gke.goog", ""),
+            tier_identity.endpoint_from_kubeconfig(text),
+        )
+        # An IP endpoint with no CA is still refused: it has nothing to verify against.
+        with self.assertRaises(ValueError):
+            tier_identity.endpoint_from_kubeconfig(text.replace("gke-0123abcd.us-east4.gke.goog", "1.2.3.4"))
+        with self.assertRaises(ValueError):
+            tier_identity.endpoint_from_kubeconfig(text.replace(".gke.goog", ".gke.goog.evil.example"))
+
+    def test_https_request_trusts_the_system_store_only_without_a_ca(self):
+        from unittest import mock
+
+        seen = []
+
+        def context(**kwargs):
+            seen.append(kwargs)
+            raise OSError("stop before connecting")
+
+        with mock.patch.object(tier_identity.ssl, "create_default_context", side_effect=context):
+            for ca in ("", "PEM"):
+                with self.assertRaises(OSError):
+                    tier_identity.https_request("GET", "https://h/x", ca, "t", None, 1)
+        self.assertEqual([{}, {"cadata": "PEM"}], seen)
 
     def test_the_tier_token_replaces_every_user(self):
         text = (

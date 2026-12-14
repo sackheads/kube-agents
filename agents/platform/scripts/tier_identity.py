@@ -72,6 +72,8 @@ HASH_ANNOTATION = "kubeagents.x-k8s.io/tier-permissions-hash"
 # TokenRequest's minimum, and how long before expiry a cached token is replaced.
 TOKEN_SECONDS = 600
 REFRESH_MARGIN_SECONDS = 120
+# A GKE DNS endpoint's host ends in this; gcloud writes no CA for one.
+DNS_ENDPOINT_SUFFIX = ".gke.goog"
 # One request to a target cluster's API server.
 REQUEST_TIMEOUT_SECONDS = 10.0
 # The most of a response body read; a TokenRequest or RBAC object is a few KB.
@@ -102,7 +104,13 @@ class Refusal(Exception):
 
 @dataclass(frozen=True)
 class Endpoint:
-    """A target cluster's API server, from the kubeconfig gcloud wrote for it."""
+    """A target cluster's API server, from the kubeconfig gcloud wrote for it.
+
+    ``ca_pem`` is the cluster CA for an IP endpoint. It is "" for a DNS endpoint
+    (``*.gke.goog``), which Google's frontend serves with a publicly signed
+    certificate: that one is verified against the system trust store, and the
+    cluster CA, which signs only the IP endpoints, would refuse it.
+    """
 
     server: str
     ca_pem: str
@@ -132,8 +140,13 @@ def endpoint_from_kubeconfig(text: str) -> Endpoint:
     ca_data = cluster.get("certificate-authority-data")
     if not isinstance(server, str) or not server.startswith("https://"):
         raise ValueError("the kubeconfig's cluster has no https server")
-    if not isinstance(ca_data, str) or not ca_data:
+    if not ca_data:
+        host = (urllib.parse.urlsplit(server).hostname or "").lower()
+        if host.endswith(DNS_ENDPOINT_SUFFIX):
+            return Endpoint(server.rstrip("/"), "")
         raise ValueError("the kubeconfig's cluster has no certificate-authority-data")
+    if not isinstance(ca_data, str):
+        raise ValueError("the kubeconfig's certificate-authority-data isn't a string")
     try:
         ca_pem = base64.b64decode(ca_data, validate=True).decode("ascii")
     except (binascii.Error, UnicodeDecodeError) as exc:
@@ -152,10 +165,11 @@ def https_request(
 ) -> tuple[int, bytes]:
     """One HTTPS call to a target API server, verified against its own CA.
 
-    No proxy from the environment, no redirect followed. Returns the status and
-    at most MAX_RESPONSE_BYTES of the body.
+    An empty ``ca_pem`` is a DNS endpoint, verified against the system trust
+    store (Endpoint). No proxy from the environment, no redirect followed.
+    Returns the status and at most MAX_RESPONSE_BYTES of the body.
     """
-    context = ssl.create_default_context(cadata=ca_pem)
+    context = ssl.create_default_context(cadata=ca_pem) if ca_pem else ssl.create_default_context()
     data = json.dumps(body).encode("utf-8") if body is not None else None
     request = urllib.request.Request(url, data=data, method=method)
     request.add_header("Authorization", f"Bearer {bearer}")
@@ -274,6 +288,7 @@ class TierMinter:
         self._timeout = timeout
         self._lock = threading.Lock()
         self._cache: dict[tuple[str, str, str], _Cached] = {}
+        self._pair_locks: dict[tuple[str, str], threading.Lock] = {}
 
     def _refuse(self, cluster: str, tier: str, why: str) -> Refusal:
         return Refusal(
@@ -391,40 +406,63 @@ class TierMinter:
         # never longer than the API was asked for.
         return _Cached(token, now + TOKEN_SECONDS)
 
-    def token_for(self, cluster: str, tier: str, endpoint: Endpoint, task: str = "") -> str:
+    def expected_hash(self, cluster: str, tier: str) -> str:
+        """The tier's rules hash from the tier file, or a Refusal: asked before anything reaches GKE."""
+        return self._expected_hash(cluster, tier)
+
+    def _cached(self, key: tuple[str, str, str], min_remaining: float) -> str | None:
+        with self._lock:
+            cached = self._cache.get(key)
+        if cached is not None and cached.expires_at - min_remaining > self._clock():
+            return cached.token
+        return None
+
+    def token_for(
+        self,
+        cluster: str,
+        tier: str,
+        endpoint: Endpoint,
+        task: str = "",
+        min_remaining: float = REFRESH_MARGIN_SECONDS,
+    ) -> str:
         """A token for ``tier`` on ``cluster``: cached, or checked and minted now.
 
         ``cluster`` is the broker's own GKE context name for the target, used as
-        the cache key and in every message.
+        the cache key and in every message. A cached token is served only while
+        it has ``min_remaining`` seconds left (at least REFRESH_MARGIN_SECONDS),
+        so the caller can ask for one that outlives its command.
+
+        The cache is read under one short lock that no network call holds. The
+        check and the mint run under a lock for this cluster and tier alone, so
+        concurrent commands at one tier mint once, and a cluster that doesn't
+        answer holds up only its own tier's commands, never another cluster's
+        or a cached token's.
         """
         expected = self._expected_hash(cluster, tier)
         key = (cluster, tier, expected)
+        min_remaining = min(max(min_remaining, REFRESH_MARGIN_SECONDS), TOKEN_SECONDS - 1)
+        token = self._cached(key, min_remaining)
+        if token is not None:
+            return token
         with self._lock:
-            cached = self._cache.get(key)
-            if cached is not None and cached.expires_at - REFRESH_MARGIN_SECONDS > self._clock():
-                return cached.token
-            # Held across the check and the mint, so concurrent commands at one
-            # tier mint once. Bounded by two reads and one mint, each
-            # REQUEST_TIMEOUT_SECONDS.
+            pair_lock = self._pair_locks.setdefault((cluster, tier), threading.Lock())
+        with pair_lock:
+            token = self._cached(key, min_remaining)
+            if token is not None:
+                return token
             bearer = self._bearer(cluster, tier)
             self.check(cluster, tier, endpoint, expected, bearer)
             minted = self.mint(cluster, tier, endpoint, bearer)
-            # Drop every entry for this cluster and tier: a hash that changed
-            # leaves the old one unreachable, and expired entries go too.
-            now = self._clock()
-            self._cache = {
-                k: v for k, v in self._cache.items() if (k[0], k[1]) != (cluster, tier) and v.expires_at > now
-            }
-            self._cache[key] = minted
-        LOGGER.info(
-            "tier identity minted cluster=%s tier=%s hash=%s credential_id=%s task=%s expires_in=%d",
-            cluster,
-            tier,
-            expected,
-            credential_id(minted.token) or "unknown",
-            task or "-",
-            TOKEN_SECONDS,
-        )
+            with self._lock:
+                # Drop every entry for this cluster and tier: a hash that
+                # changed leaves the old one unreachable, and expired entries
+                # go too.
+                now = self._clock()
+                self._cache = {
+                    k: v for k, v in self._cache.items() if (k[0], k[1]) != (cluster, tier) and v.expires_at > now
+                }
+                self._cache[key] = minted
+        log_mint("minted", cluster, tier, expected, minted.token, task)
         return minted.token
 
     def _bearer(self, cluster: str, tier: str) -> str:
@@ -432,6 +470,20 @@ class TierMinter:
             return self._google_token()
         except Exception as exc:  # noqa: BLE001 -- any failure to get the broker's token refuses the command
             raise self._refuse(cluster, tier, f"the broker has no Google access token ({type(exc).__name__})") from None
+
+
+def log_mint(what: str, cluster: str, tier: str, expected: str, token: str, task: str) -> None:
+    """The audit line for a mint: what the target cluster's audit log can be joined to."""
+    LOGGER.info(
+        "tier identity %s cluster=%s tier=%s hash=%s credential_id=%s task=%s expires_in=%d",
+        what,
+        cluster,
+        tier,
+        expected,
+        credential_id(token) or "unknown",
+        task or "-",
+        TOKEN_SECONDS,
+    )
 
 
 def kubeconfig_with_tier_token(managed_text: str, token: str) -> str:
@@ -575,6 +627,7 @@ class Prober:
             minted = self._minter.mint(cluster, tier, endpoint, bearer)
         except Refusal as exc:
             return ProbeResult(cluster, tier, False, str(exc)[:400])
+        log_mint("probe minted", cluster, tier, found.entry.hash, minted.token, "")
         review = review_for(found.entry.rules)
         if review is None:
             return ProbeResult(cluster, tier, False, "the tier grants no read the probe can check")

@@ -34,10 +34,18 @@ class RecordingMinter:
 
     def __init__(self):
         self.calls: list[tuple[str, str, tier_identity.Endpoint, str]] = []
+        self.min_remaining: list[float] = []
         self.refusal: tier_identity.Refusal | None = None
+        self.preflight_refusal: tier_identity.Refusal | None = None
 
-    def token_for(self, cluster, tier, endpoint, task=""):
+    def expected_hash(self, cluster, tier):
+        if self.preflight_refusal is not None:
+            raise self.preflight_refusal
+        return "sha256:11"
+
+    def token_for(self, cluster, tier, endpoint, task="", min_remaining=tier_identity.REFRESH_MARGIN_SECONDS):
         self.calls.append((cluster, tier, endpoint, task))
+        self.min_remaining.append(min_remaining)
         if self.refusal is not None:
             raise self.refusal
         return f"TIER-{tier}-{len(self.calls)}"
@@ -185,6 +193,21 @@ class TierIdentityPathTest(unittest.TestCase):
         with self.assertRaises(tier_identity.Refusal):
             self.run_kubectl(executor, kubeconfig_context=self.context(), tier=("read", "t"))
         self.assertEqual([], list(executor.kubeconfig_dir.glob("*.tier-*.yaml")))
+
+    def test_a_tier_the_broker_refuses_never_reaches_gke(self):
+        minter = RecordingMinter()
+        minter.preflight_refusal = tier_identity.Refusal("tier identity refused cluster x tier 'oncall': no permissions")
+        executor = self.executor(minter)
+        with self.assertRaises(tier_identity.Refusal):
+            self.run_kubectl(executor, kubeconfig_context=self.context(), tier=("oncall", "t"))
+        self.assertEqual([], self.gke_calls(), "get-credentials ran for a tier the broker refuses")
+        self.assertEqual([], minter.calls)
+
+    def test_the_token_asked_for_outlives_the_longest_command(self):
+        minter = RecordingMinter()
+        executor = self.executor(minter)
+        self.run_kubectl(executor, kubeconfig_context=self.context(), tier=("read", "t"))
+        self.assertEqual([executor.timeout_seconds + 30], minter.min_remaining)
 
     def test_the_brokers_own_read_stays_on_its_own_identity(self):
         minter = RecordingMinter()
@@ -394,3 +417,27 @@ class StartTierIdentityTest(unittest.TestCase):
         self.assertEqual("kubeagents-system", self.executor.tier_minter.agent_namespace)
         self.assertIsInstance(CredentialProxyHandler.tier_probe, tier_identity.Prober)
         start.assert_called_once()
+
+
+class ProbeSkipsExcludedClustersTest(StartTierIdentityTest):
+    """An excluded cluster, the host included, is never probed, so it can't hold the probe not ready."""
+
+    def test_an_excluded_cluster_is_left_out(self):
+        from unittest import mock
+
+        import scope_exclude
+
+        excluded = {"host"}
+
+        def refuse(target):
+            if target.cluster in excluded:
+                raise scope_exclude.ExcludedCluster("cluster", "excluded")
+
+        self.executor._refuse_excluded = refuse
+        self.executor._ambient_target = lambda: credential_proxy.ClusterTarget("proj-h", "us-east4", "host")
+        with mock.patch.dict(os.environ, {credential_proxy.PLATFORM_NAMESPACE_ENV: "kubeagents-system"}), \
+                mock.patch.object(tier_identity.Prober, "start"):
+            credential_proxy.start_tier_identity(self.executor, self.tiers)
+        self.assertEqual(([], ""), CredentialProxyHandler.tier_probe._clusters())
+        excluded.clear()
+        self.assertEqual(([("proj-h", "us-east4", "host")], ""), CredentialProxyHandler.tier_probe._clusters())
