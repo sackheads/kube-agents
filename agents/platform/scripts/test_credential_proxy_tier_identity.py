@@ -1,0 +1,340 @@
+"""Tier identity through the broker (#9520): the executor's join and the /v1/exec route.
+
+tier_identity's own tests cover the check, the mint and the cache. These cover
+what they can't: that a profile caller's kubectl is really handed its tier's
+token, that every kubectl path goes past the mint with the switch on, that a
+caller with no tier is refused before GKE is asked anything, and that the
+switch off leaves every path as it was.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import shutil
+import stat
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+
+import credential_proxy
+import test_credential_proxy as base
+import test_credential_proxy_profile as profile
+import tier_identity
+import tier_permissions
+from credential_proxy import CommandExecutor, CredentialProxyHandler
+
+CA_PEM = "-----BEGIN CERTIFICATE-----\nZmFrZQ==\n-----END CERTIFICATE-----\n"
+
+
+class RecordingMinter:
+    """A TierMinter stand-in: records each mint, or raises what it's told to."""
+
+    def __init__(self):
+        self.calls: list[tuple[str, str, tier_identity.Endpoint, str]] = []
+        self.refusal: tier_identity.Refusal | None = None
+
+    def token_for(self, cluster, tier, endpoint, task=""):
+        self.calls.append((cluster, tier, endpoint, task))
+        if self.refusal is not None:
+            raise self.refusal
+        return f"TIER-{tier}-{len(self.calls)}"
+
+
+class TierIdentityPathTest(unittest.TestCase):
+    """The executor with tier identity on, against a real subprocess reading a real file."""
+
+    PROJECT = "kagents-dev"
+    LOCATION = "us-east4"
+    CLUSTER = "target-cluster"
+    HOST = "host-cluster"
+
+    setUp = base.ScopedServiceAccountPathTest.setUp
+    gke_calls = base.ScopedServiceAccountPathTest.gke_calls
+    fake_kubectl = base.ScopedServiceAccountPathTest.fake_kubectl
+
+    def context(self, cluster=None):
+        return f"gke_{self.PROJECT}_{self.LOCATION}_{cluster or self.CLUSTER}"
+
+    def executor(self, minter=None, *, scoped_pool=None):
+        executor = CommandExecutor(
+            timeout_seconds=30,
+            max_output_bytes=1 << 16,
+            state_dir=str(Path(self.temp_dir.name) / "state"),
+            scoped_pool=scoped_pool,
+        )
+        executor.environment["GET_CREDENTIALS_LOG"] = str(self.get_credentials_log)
+        self.fake_gcloud(executor)
+        self.fake_kubectl(executor)
+        if minter is not None:
+            executor.tier_minter = minter
+        managed = Path(executor.environment["KUBECONFIG"])
+        managed.parent.mkdir(parents=True, exist_ok=True)
+        managed.write_text(f"apiVersion: v1\nkind: Config\ncurrent-context: {self.context(self.HOST)}\n", encoding="utf-8")
+        return executor
+
+    def fake_gcloud(self, executor):
+        """get-credentials as the real one writes it, CA included, which the mint reads the endpoint from."""
+        stub_dir = Path(self.temp_dir.name) / "fake-bin"
+        stub_dir.mkdir(parents=True, exist_ok=True)
+        stub = stub_dir / "gcloud"
+        ca = base64.b64encode(CA_PEM.encode()).decode()
+        stub.write_text(
+            textwrap.dedent(
+                f"""\
+                #!/bin/bash
+                set -u
+                project=""; location=""; cluster=""
+                for arg in "$@"; do
+                    case "$arg" in
+                        --project=*) project="${{arg#--project=}}" ;;
+                        --location=*) location="${{arg#--location=}}" ;;
+                        container|clusters|get-credentials|--*) ;;
+                        *) [ -n "$cluster" ] || cluster="$arg" ;;
+                    esac
+                done
+                ctx="gke_${{project}}_${{location}}_${{cluster}}"
+                echo "$ctx" >> "$GET_CREDENTIALS_LOG"
+                cat > "$KUBECONFIG" <<YAML
+                apiVersion: v1
+                kind: Config
+                current-context: ${{ctx}}
+                clusters:
+                - name: ${{ctx}}
+                  cluster:
+                    server: https://198.51.100.1
+                    certificate-authority-data: {ca}
+                contexts:
+                - name: ${{ctx}}
+                  context:
+                    cluster: ${{ctx}}
+                    user: ${{ctx}}
+                users:
+                - name: ${{ctx}}
+                  user:
+                    exec:
+                      apiVersion: client.authentication.k8s.io/v1beta1
+                      command: gke-gcloud-auth-plugin
+                YAML
+                """
+            ),
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        executor.executables["gcloud"] = str(stub)
+
+    def run_kubectl(self, executor, **kwargs):
+        return executor.execute(["kubectl", "get", "pods"], **kwargs)
+
+    def test_a_callers_kubectl_runs_on_its_tiers_token(self):
+        minter = RecordingMinter()
+        executor = self.executor(minter)
+        result = self.run_kubectl(executor, kubeconfig_context=self.context(), tier=("read", "task-1"))
+        self.assertEqual(0, result.exit_code, result.stderr)
+        self.assertIn("token: TIER-read-1", result.stdout)
+        self.assertNotIn("gke-gcloud-auth-plugin", result.stdout)
+        self.assertEqual(
+            [(self.context(), "read", tier_identity.Endpoint("https://198.51.100.1", CA_PEM), "task-1")], minter.calls
+        )
+        written = executor.kubeconfig_dir / f"{self.context()}.tier-read.yaml"
+        self.assertIn(f"KUBECONFIG={written}", result.stdout)
+        self.assertEqual(0o600, stat.S_IMODE(written.stat().st_mode))
+
+    def test_two_tiers_on_one_cluster_get_two_files(self):
+        executor = self.executor(RecordingMinter())
+        read = self.run_kubectl(executor, kubeconfig_context=self.context(), tier=("read", "t1"))
+        sre = self.run_kubectl(executor, kubeconfig_context=self.context(), tier=("sre", "t2"))
+        self.assertIn(".tier-read.yaml", read.stdout)
+        self.assertIn(".tier-sre.yaml", sre.stdout)
+        self.assertIn("token: TIER-sre-2", sre.stdout)
+
+    def test_every_kubectl_path_is_minted(self):
+        """The named context, a --kubeconfig flag, and no cluster named at all (the host)."""
+        cases = {
+            "context": ({"kubeconfig_context": self.context()}, ["kubectl", "get", "pods"], self.context()),
+            "flag": ({}, ["kubectl", f"--kubeconfig={self.context()}", "get", "pods"], self.context()),
+            "ambient": ({}, ["kubectl", "get", "pods"], self.context(self.HOST)),
+        }
+        for label, (kwargs, argv, expected) in cases.items():
+            with self.subTest(label):
+                minter = RecordingMinter()
+                executor = self.executor(minter)
+                result = executor.execute(argv, tier=("read", "t"), **kwargs)
+                self.assertEqual(0, result.exit_code, result.stderr)
+                self.assertIn("token: TIER-read-1", result.stdout)
+                self.assertEqual([expected], [c[0] for c in minter.calls])
+
+    def test_a_caller_with_no_tier_is_refused_before_gke_is_asked(self):
+        for label, kwargs in (("None", {"tier": None}), ("unset", {}), ("empty", {"tier": ("", "t")})):
+            with self.subTest(label):
+                minter = RecordingMinter()
+                executor = self.executor(minter)
+                with self.assertRaises(tier_identity.Refusal) as raised:
+                    self.run_kubectl(executor, kubeconfig_context=self.context(), **kwargs)
+                self.assertIn(self.context(), str(raised.exception))
+                self.assertIn("names no tier", str(raised.exception))
+                self.assertEqual([], minter.calls)
+                self.assertEqual([], self.gke_calls(), "get-credentials ran for a command no tier vouches for")
+
+    def test_a_refused_mint_refuses_the_command(self):
+        minter = RecordingMinter()
+        minter.refusal = tier_identity.Refusal("tier identity refused cluster x tier 'read': no")
+        executor = self.executor(minter)
+        with self.assertRaises(tier_identity.Refusal):
+            self.run_kubectl(executor, kubeconfig_context=self.context(), tier=("read", "t"))
+        self.assertEqual([], list(executor.kubeconfig_dir.glob("*.tier-*.yaml")))
+
+    def test_the_brokers_own_read_stays_on_its_own_identity(self):
+        minter = RecordingMinter()
+        executor = self.executor(minter)
+        result = self.run_kubectl(executor, kubeconfig_context=self.context(), tier=credential_proxy.TIER_BROKER_OWN)
+        self.assertEqual(0, result.exit_code, result.stderr)
+        self.assertIn("gke-gcloud-auth-plugin", result.stdout)
+        self.assertEqual([], minter.calls)
+
+    def test_cluster_read_passes_broker_own_only_with_the_switch_on(self):
+        seen = []
+
+        class Stub:
+            exclusions = None
+            tier_minter = None
+
+            def execute(self, argv, **kwargs):
+                seen.append(kwargs)
+                return credential_proxy.ExecutionResult(
+                    exit_code=0, stdout="", stderr="", duration_ms=0, truncated=False, timed_out=False
+                )
+
+        stub = Stub()
+        credential_proxy._cluster_read(stub, ["kubectl", "get", "ns"], "ctx")
+        stub.tier_minter = RecordingMinter()
+        credential_proxy._cluster_read(stub, ["kubectl", "get", "ns"], "ctx")
+        self.assertNotIn("tier", seen[0])
+        self.assertIs(credential_proxy.TIER_BROKER_OWN, seen[1]["tier"])
+
+    def test_gcloud_is_not_minted(self):
+        minter = RecordingMinter()
+        executor = self.executor(minter)
+        stub = Path(self.temp_dir.name) / "fake-bin" / "gcloud-list"
+        stub.write_text("#!/bin/bash\necho listed\n", encoding="utf-8")
+        stub.chmod(0o755)
+        executor.executables["gcloud"] = str(stub)
+        result = executor.execute(["gcloud", "container", "clusters", "list"], tier=("read", "t"))
+        self.assertEqual(0, result.exit_code, result.stderr)
+        self.assertEqual([], minter.calls)
+
+    def test_the_switch_off_leaves_kubeconfigs_as_they_were(self):
+        executor = self.executor(None)
+        self.assertIsNone(executor.tier_minter)
+        result = self.run_kubectl(executor, kubeconfig_context=self.context(), tier=("read", "t"))
+        self.assertEqual(0, result.exit_code, result.stderr)
+        self.assertIn("gke-gcloud-auth-plugin", result.stdout)
+        self.assertEqual([], list(executor.kubeconfig_dir.glob("*.tier-*.yaml")))
+
+
+class ProfileTierIdentityRouteTest(profile.ProfileRouteHarness):
+    """The /v1/exec route with tier identity on: the caller's tier reaches the executor,
+    a refusal is answered under its own rule, and #9440's broker refusal is lifted."""
+
+    def setUp(self):
+        self.addCleanup(
+            self._restore, "tier_permissions", "tier_permissions" in CredentialProxyHandler.__dict__,
+            CredentialProxyHandler.__dict__.get("tier_permissions"),
+        )
+        super().setUp()
+        self.executor.tier_minter = RecordingMinter()
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        self.path = os.path.join(directory, "tier-permissions.json")
+        with open(self.path, "w", encoding="utf-8") as fh:
+            fh.write('{"tiers":[{"name":"read","hash":"sha256:11","kubernetes":{"rules":[]}}]}')
+        CredentialProxyHandler.tier_permissions = tier_permissions.TierPermissions(self.path)
+
+    def test_the_callers_tier_and_task_reach_the_executor(self):
+        status, body = self.post({"argv": ["kubectl", "get", "pods"]})
+        self.assertEqual(200, status, body)
+        (_, kwargs), = self.executor.calls
+        tier, task = kwargs["tier"]
+        self.assertEqual("read", tier)
+        self.assertTrue(task)
+
+    def test_a_narrowed_tier_is_not_refused_by_the_broker_with_the_switch_on(self):
+        # The same file refuses this kubectl under RULE_TIER_PERMISSIONS with the switch off
+        # (test_credential_proxy_profile.ProfileTierPermissionsRouteTest).
+        status, body = self.post({"argv": ["kubectl", "get", "pods"]})
+        self.assertEqual(200, status, body)
+
+    def test_a_refusal_is_answered_under_its_rule(self):
+        def refuse(argv, **kwargs):
+            raise tier_identity.Refusal("tier identity refused cluster gke_p_l_c tier 'read': no ServiceAccount")
+
+        self.executor.execute = refuse
+        status, body = self.post({"argv": ["kubectl", "get", "pods"]})
+        self.assertEqual(403, status, body)
+        self.assertEqual(tier_identity.RULE_TIER_IDENTITY, body["rule"])
+        self.assertIn("gke_p_l_c", body["message"])
+
+    def test_gcloud_carries_the_tier_too_and_the_executor_ignores_it(self):
+        status, body = self.post({"argv": ["gcloud", "container", "clusters", "list"]})
+        self.assertEqual(200, status, body)
+
+    def test_the_switch_off_passes_no_tier(self):
+        self.executor.tier_minter = None
+        os.remove(self.path)
+        status, body = self.post({"argv": ["kubectl", "get", "pods"]})
+        self.assertEqual(200, status, body)
+        (_, kwargs), = self.executor.calls
+        self.assertNotIn("tier", kwargs)
+
+
+class ProbeListenerTest(unittest.TestCase):
+    """GET tier_identity.PROBE_PATH: the last results, read-only; 404 with the switch off."""
+
+    def setUp(self):
+        self.addCleanup(setattr, CredentialProxyHandler, "tier_probe", CredentialProxyHandler.tier_probe)
+
+    def get(self, handler_class):
+        server = credential_proxy.start_metrics_listener("127.0.0.1", 0) if handler_class == "metrics" else (
+            credential_proxy.start_health_listener("127.0.0.1", 0)
+        )
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        import urllib.error
+        import urllib.request
+
+        url = f"http://127.0.0.1:{server.server_address[1]}{tier_identity.PROBE_PATH}"
+        try:
+            with urllib.request.urlopen(url, timeout=5) as response:
+                return response.status, json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            return exc.code, None
+
+    def test_off_is_not_found(self):
+        CredentialProxyHandler.tier_probe = None
+        for listener in ("metrics", "health"):
+            with self.subTest(listener):
+                self.assertEqual(404, self.get(listener)[0])
+
+    def test_on_serves_the_report_and_starts_nothing(self):
+        class Probe:
+            rounds = 0
+
+            def report(self):
+                return {"ready": False, "results": [{"cluster": "c", "tier": "read", "ok": False, "reason": "r"}]}
+
+            def run_round(self):
+                Probe.rounds += 1
+
+        CredentialProxyHandler.tier_probe = Probe()
+        for listener in ("metrics", "health"):
+            with self.subTest(listener):
+                status, body = self.get(listener)
+                self.assertEqual(200, status)
+                self.assertEqual("r", body["results"][0]["reason"])
+        self.assertEqual(0, Probe.rounds)
+
+
+if __name__ == "__main__":
+    unittest.main()

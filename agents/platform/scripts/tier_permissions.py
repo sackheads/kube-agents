@@ -79,26 +79,46 @@ def _object(value: object, keys: frozenset[str], what: str) -> dict:
     return value
 
 
-def parse_tier_names(raw: bytes) -> frozenset[str]:
-    """The names of the tiers the file lists, rules or deny-all alike.
+@dataclass(frozen=True)
+class TierEntry:
+    """One tier as the file lists it.
+
+    ``hash`` is the operator's hash of the tier's rules, compared as an opaque
+    string with the rendered ClusterRole's annotation (tier_identity). ``error``
+    is set on a tier the operator rendered deny-all. ``rules`` are the rule
+    objects as the file holds them.
+    """
+
+    name: str
+    hash: str
+    error: str
+    rules: tuple[dict, ...]
+
+
+def parse_tiers(raw: bytes) -> dict[str, TierEntry]:
+    """The tiers the file lists, by name, rules or deny-all alike.
 
     Raises ValueError for anything that isn't the operator's shape, read as
     strictly as kube-proxy reads it: only the file's own keys, spelled exactly
     and none repeated, a ``tiers`` list of objects each with a non-empty string
-    name, and no tier listed twice.
+    name, and no tier listed twice. A ``hash`` or ``error`` that is present
+    must be a string.
     """
     data = _object(json.loads(raw, object_pairs_hook=_no_repeated_keys), FILE_KEYS, "the file")
     if not isinstance(data.get("tiers"), list):
         raise ValueError('no "tiers" list')
-    names = set()
+    tiers: dict[str, TierEntry] = {}
     for entry in data["tiers"]:
         entry = _object(entry, TIER_KEYS, "a tier entry")
         name = entry.get("name")
         if not isinstance(name, str) or not name:
             raise ValueError("a tier entry with no name")
-        if name in names:
+        if name in tiers:
             raise ValueError(f"tier {name!r} is listed twice")
-        names.add(name)
+        for key in ("hash", "error"):
+            if not isinstance(entry.get(key, ""), str):
+                raise ValueError(f"tier {name!r}'s {key} isn't a string")
+        rules: list = []
         if "kubernetes" in entry:
             kubernetes = _object(entry["kubernetes"], KUBERNETES_KEYS, f"tier {name!r}'s kubernetes")
             rules = kubernetes.get("rules", [])
@@ -106,7 +126,13 @@ def parse_tier_names(raw: bytes) -> frozenset[str]:
                 raise ValueError(f"tier {name!r}'s rules aren't a list")
             for rule in rules:
                 _object(rule, RULE_KEYS, f"a rule of tier {name!r}")
-    return frozenset(names)
+        tiers[name] = TierEntry(name, entry.get("hash", ""), entry.get("error", ""), tuple(rules))
+    return tiers
+
+
+def parse_tier_names(raw: bytes) -> frozenset[str]:
+    """The names of the tiers the file lists, rules or deny-all alike (parse_tiers)."""
+    return frozenset(parse_tiers(raw))
 
 
 class TierPermissions:
@@ -121,7 +147,7 @@ class TierPermissions:
         self._path = path.strip()
         self._lock = threading.Lock()
         self._stat: tuple[int, int, int, int] | None = None
-        self._names: frozenset[str] | None = None  # the last good file's tiers
+        self._tiers: dict[str, TierEntry] | None = None  # the last good file's tiers
         self._present = False
         self._unreadable = False
         self._last_failure = ""
@@ -136,7 +162,7 @@ class TierPermissions:
         except FileNotFoundError:
             if self._present:
                 LOGGER.warning("%s path=%s", REMOVED_MESSAGE, self._path)
-            self._stat, self._names, self._present, self._unreadable, self._last_failure = None, None, False, False, ""
+            self._stat, self._tiers, self._present, self._unreadable, self._last_failure = None, None, False, False, ""
             return
         except OSError as exc:
             self._fail(exc)
@@ -155,15 +181,15 @@ class TierPermissions:
             return
         self._stat, self._present = key, True
         try:
-            names = parse_tier_names(raw)
+            tiers = parse_tiers(raw)
         except Exception as exc:  # noqa: BLE001 -- any file that doesn't parse, a RecursionError included, fails closed
             self._fail(exc)
             return
-        self._names, self._unreadable, self._last_failure = names, False, ""
+        self._tiers, self._unreadable, self._last_failure = tiers, False, ""
 
     def _fail(self, exc: BaseException) -> None:
         self._present = True
-        if self._names is None:
+        if self._tiers is None:
             self._unreadable = True
         failure = f"{type(exc).__name__}: {exc}"
         if failure != self._last_failure:
@@ -181,7 +207,7 @@ class TierPermissions:
             return ALLOWED
         with self._lock:
             self._refresh()
-            names, unreadable = self._names, self._unreadable
+            names, unreadable = frozenset(self._tiers or ()), self._unreadable
         if unreadable:
             return Decision(
                 True,
@@ -198,3 +224,44 @@ class TierPermissions:
                 "(the operator's A2A_PROFILE_KUBE_PROXY) so the task's kubectl goes through kube-proxy.",
             )
         return ALLOWED
+
+    def lookup(self, tier: str) -> Lookup:
+        """The file's entry for ``tier``, for the tier-identity mint (tier_identity).
+
+        Unlike ``decide``, nothing here is permissive: no path, no file, a file
+        that has never loaded, and a tier the file doesn't list are each an
+        answer with no entry, and the reason the mint refuses with.
+        """
+        if not self._path:
+            return Lookup(None, "the broker has no tier permissions file (CREDENTIAL_PROXY_TIER_PERMISSIONS_FILE)")
+        with self._lock:
+            self._refresh()
+            tiers, unreadable, present = self._tiers, self._unreadable, self._present
+        if unreadable:
+            return Lookup(None, "the tier permissions file couldn't be read")
+        if not present or tiers is None:
+            return Lookup(None, "no tier sets permissions, so the tier permissions file isn't rendered")
+        entry = tiers.get(tier)
+        if entry is None:
+            return Lookup(None, f"tier {tier!r} sets no permissions")
+        if entry.error:
+            return Lookup(None, f"tier {tier!r} is rendered deny-all: {entry.error[:200]}")
+        if not entry.hash:
+            return Lookup(None, f"tier {tier!r} has no rules hash in the tier permissions file")
+        return Lookup(entry, "")
+
+    def snapshot(self) -> tuple[tuple[int, int, int, int] | None, tuple[str, ...]]:
+        """The file's stat key and its tier names, refreshed: what the probe re-runs on."""
+        if not self._path:
+            return None, ()
+        with self._lock:
+            self._refresh()
+            return self._stat, tuple(sorted(self._tiers or ()))
+
+
+@dataclass(frozen=True)
+class Lookup:
+    """``lookup``'s answer: the entry, or None and why not."""
+
+    entry: TierEntry | None
+    reason: str

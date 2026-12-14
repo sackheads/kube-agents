@@ -8,6 +8,7 @@ import base64
 import cluster_metadata_scope
 import config_connector_metadata
 import container_metadata
+import contextvars
 import instance_metadata
 import codecs
 import collections
@@ -64,6 +65,7 @@ import mcp_policy
 import providers
 import repo_ref
 import schedule_tool
+import tier_identity
 import tier_permissions
 import scope_exclude
 import scope_policy
@@ -14519,6 +14521,27 @@ def _git_plan(argv: list[str]) -> tuple[str | None, list[str]]:
 # increment cannot afford to reach by omission.
 _FROM_ENVIRONMENT = object()
 
+# The tier a command runs at under tier identity (tier_identity), for the
+# length of one CommandExecutor.execute: a (tier, task) pair for a caller's
+# command, TIER_BROKER_OWN for a read the broker makes for itself, and unset
+# otherwise. With the switch on, _kubeconfig_for refuses a kubectl kubeconfig
+# for anything but a pair or TIER_BROKER_OWN, so a path that forgets to say
+# whose command it is fails closed.
+TIER_BROKER_OWN = object()
+_TIER_UNSET = object()
+_TIER_CALL: contextvars.ContextVar[object] = contextvars.ContextVar("tier_identity_call", default=_TIER_UNSET)
+# A tier identity refusal's log line: the fixed text with a context name and a
+# tier name, each a validated DNS-label-shaped value, and a short reason.
+TIER_IDENTITY_REFUSAL_LOG_LENGTH = 640
+
+
+def _caller_tier(principal: "Principal") -> tuple[str, str] | None:
+    """The verified credential's (tier, task), or None when it names no tier."""
+    task = principal.task
+    if task is None or not isinstance(getattr(task, "tier", None), str) or not task.tier:
+        return None
+    return task.tier, str(getattr(task, "task", "") or "")
+
 
 def _within(root: Path, candidate: Path) -> bool:
     return candidate == root or root in candidate.parents
@@ -15056,6 +15079,9 @@ class _AdmissionTicket:
 
 class CommandExecutor:
     ALLOWED_EXECUTABLES = broker_executables()
+    # Tier identity's minter (tier_identity.TierMinter), set by main() when
+    # A2A_TIER_IDENTITY is "true"; None leaves every kubeconfig as before.
+    tier_minter: "tier_identity.TierMinter | None" = None
 
     def __init__(
         self,
@@ -16188,6 +16214,40 @@ class CommandExecutor:
         caller: socket.socket | None = None,
         confined: task_confinement.Confined | None = None,
         gcloud_attribution: str | None = None,
+        tier: object = _TIER_UNSET,
+    ) -> ExecutionResult:
+        """Run a command, at ``tier`` under tier identity (_execute_request).
+
+        ``tier`` is the caller's (tier, task) pair, None for a caller whose
+        credential named no tier, or TIER_BROKER_OWN for a read the broker
+        makes for itself. It is read only with tier identity on, by
+        _kubeconfig_for, which refuses a kubectl kubeconfig for anything else.
+        """
+        reset = _TIER_CALL.set(tier)
+        try:
+            return self._execute_request(
+                argv,
+                stdin=stdin,
+                cwd=cwd,
+                kubeconfig_context=kubeconfig_context,
+                wants_kubeconfig=wants_kubeconfig,
+                caller=caller,
+                confined=confined,
+                gcloud_attribution=gcloud_attribution,
+            )
+        finally:
+            _TIER_CALL.reset(reset)
+
+    def _execute_request(
+        self,
+        argv: list[str],
+        stdin: str | None = None,
+        cwd: str | None = None,
+        kubeconfig_context: str | None = None,
+        wants_kubeconfig: bool = False,
+        caller: socket.socket | None = None,
+        confined: task_confinement.Confined | None = None,
+        gcloud_attribution: str | None = None,
     ) -> ExecutionResult:
         """Run an agent-selected command.
 
@@ -16284,11 +16344,11 @@ class CommandExecutor:
             # two cannot disagree, and is left alone otherwise, which is what
             # the flag path did before the pool existed.
             kubeconfig_path = (
-                flag_kubeconfig if self.scoped_pool is not None and scoped else None
+                flag_kubeconfig if self._kubectl_selects() and scoped else None
             )
         elif kubeconfig_context:
             kubeconfig_path = self._resolve_kubeconfig(kubeconfig_context, scoped=scoped)
-        elif self.scoped_pool is not None and executable == "kubectl":
+        elif self._kubectl_selects() and executable == "kubectl":
             # `KUBECONFIG` is in the base environment, so this branch is not
             # "no cluster" — it is "the sidecar's default cluster", and it has to
             # go through selection like any other.
@@ -17442,6 +17502,10 @@ class CommandExecutor:
         # hands out or runs a command under comes through here, a cached file
         # included, so an excluded cluster is refused whatever filled the cache.
         self._refuse_excluded(target)
+        if self.tier_minter is not None and scoped:
+            call = _TIER_CALL.get()
+            if call is not TIER_BROKER_OWN:
+                return self._tier_kubeconfig(target, call)
         if self.scoped_pool is None or not scoped:
             # Not scoped: a non-kubectl request that named a kubeconfig. The
             # file is still regenerated -- the name-not-content property does
@@ -17467,6 +17531,48 @@ class CommandExecutor:
         finally:
             scratch.unlink(missing_ok=True)
         return scoped
+
+    def _kubectl_selects(self) -> bool:
+        """Whether every kubectl kubeconfig goes through _kubeconfig_for: the pool or tier identity is on."""
+        return self.scoped_pool is not None or self.tier_minter is not None
+
+    def _tier_kubeconfig(self, target: ClusterTarget, call: object) -> Path:
+        """The kubeconfig for ``target`` at the caller's tier (tier_identity).
+
+        ``call`` is the (tier, task) pair execute was given; anything else is a
+        command no caller's tier vouches for, and is refused rather than run
+        on the broker's own identity. The managed kubeconfig supplies only the
+        API server and its CA; its credential is replaced outright by the tier
+        token. One file per cluster and tier, so two tiers' commands on one
+        cluster never share a file.
+        """
+        if not (isinstance(call, tuple) and len(call) == 2 and isinstance(call[0], str) and call[0]):
+            raise tier_identity.Refusal(
+                f"tier identity refused cluster {target.context_name}: the caller's credential names no tier,"
+                " and the broker doesn't fall back to its own identity"
+            )
+        tier, task = call
+        managed = self._ensure_managed_kubeconfig(target)
+        text = managed.read_text(encoding="utf-8")
+        try:
+            endpoint = tier_identity.endpoint_from_kubeconfig(text)
+        except ValueError as exc:
+            raise tier_identity.Refusal(
+                f"tier identity refused cluster {target.context_name} tier {tier!r}: {exc}"
+            ) from None
+        token = self.tier_minter.token_for(target.context_name, tier, endpoint, task=str(task or ""))
+        document = tier_identity.kubeconfig_with_tier_token(text, token)
+        path = self.kubeconfig_dir / f"{target.context_name}.tier-{tier}.yaml"
+        scratch = self.kubeconfig_dir / f".tier-{uuid.uuid4().hex}.yaml"
+        try:
+            # Created 0600 by the open itself, as the pool's file is.
+            handle = os.open(scratch, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                stream.write(document)
+            os.replace(scratch, path)
+        finally:
+            scratch.unlink(missing_ok=True)
+        return path
 
     def _refuse_excluded(self, target: ClusterTarget) -> None:
         """Raise scope_exclude.ExcludedCluster for a cluster the install excludes."""
@@ -18165,7 +18271,10 @@ def _cluster_read(executor: CommandExecutor, argv: list[str], context: str) -> t
         except scope_exclude.ExcludedCluster as error:
             return 1, "", str(error)
     try:
-        result = executor.execute(argv, kubeconfig_context=context or None)
+        # The broker's own read, on its own identity under tier identity too:
+        # it is no caller's command. Passed only when tier identity is on.
+        own = {"tier": TIER_BROKER_OWN} if getattr(executor, "tier_minter", None) is not None else {}
+        result = executor.execute(argv, kubeconfig_context=context or None, **own)
     except (ValueError, RuntimeError, OSError, scope_exclude.ExcludedCluster) as error:
         return 1, "", str(error)
     if result.truncated or result.timed_out:
@@ -20031,7 +20140,24 @@ class MetricsHandler(BaseHTTPRequestHandler):
             return None
         return lifecycle
 
+    def _tier_probe_report(self) -> bool:
+        """Answer GET tier_identity.PROBE_PATH, read-only: True when this was that path.
+
+        The last results only; nothing here starts a probe or a mint. 404 with
+        tier identity off.
+        """
+        if self.path != tier_identity.PROBE_PATH:
+            return False
+        probe = CredentialProxyHandler.tier_probe
+        if probe is None:
+            self.send_error(HTTPStatus.NOT_FOUND)
+        else:
+            self._write_json(HTTPStatus.OK, probe.report())
+        return True
+
     def do_GET(self) -> None:  # noqa: N802
+        if self._tier_probe_report():
+            return
         if self.path == CONTROL_STATUS_PATH:
             lifecycle = self._control_authorized()
             if lifecycle is not None:
@@ -20153,6 +20279,8 @@ class HealthHandler(MetricsHandler):
     server_version = HEALTH_SERVER_HEADER
 
     def do_GET(self) -> None:  # noqa: N802
+        if self._tier_probe_report():
+            return
         if self.path != HEALTHZ_PATH:
             self.send_error(HTTPStatus.NOT_FOUND)
             return
@@ -20322,6 +20450,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     # The tier permissions file, installed by main from the environment; the
     # default reads none and narrows no tier (tier_permissions).
     tier_permissions: tier_permissions.TierPermissions = tier_permissions.TierPermissions("")
+    # Tier identity's readiness probe (tier_identity.Prober), set by
+    # start_tier_identity; its last results are on the metrics and health
+    # listeners at tier_identity.PROBE_PATH.
+    tier_probe: "tier_identity.Prober | None" = None
     # The profile role's, the same way (profile_slot_limit_from_env).
     profile_slots: "SessionSlots | None" = None
     # The resource watermark gate, installed by serve() beside the executor;
@@ -21765,7 +21897,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         # A profile task whose tier has its own permissions runs no kubectl here:
         # only kube-proxy can hold its requests to them (tier_permissions). The
         # worker's routed kubectl never reaches this route.
-        if principal.role == CALLER_ROLE_PROFILE and argv[0] == "kubectl":
+        # With tier identity on the command runs as the tier's own
+        # ServiceAccount, whose ClusterRole the API server enforces, so the
+        # broker no longer refuses a narrowed tier here (_tier_kubeconfig).
+        tier_minter = getattr(self.executor, "tier_minter", None)
+        if principal.role == CALLER_ROLE_PROFILE and argv[0] == "kubectl" and tier_minter is None:
             tier_decision = self.tier_permissions.decide(principal.task.tier if principal.task is not None else None)
             if tier_decision.refused:
                 LOGGER.warning(
@@ -22168,6 +22304,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                         if gcloud_attribution is not None and exec_argv[0] == GCLOUD_EXECUTABLE
                         else {}
                     ),
+                    # The caller's tier, only with tier identity on: the
+                    # verified credential's tier and task, or None, which
+                    # _tier_kubeconfig refuses.
+                    **({"tier": _caller_tier(principal)} if tier_minter is not None else {}),
                 )
                 if result.abandoned:
                     # The connection is gone, so there is no response to write;
@@ -22300,6 +22440,28 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             return
         except scope_exclude.ExcludedCluster as exc:
             self._refuse_excluded_cluster(exc, request_id, audit, count)
+            return
+        except tier_identity.Refusal as exc:
+            # The message names the cluster (the broker's context name for a
+            # cluster parse_gke_context validated) and the tier (from a
+            # verified credential), and why: never a token, and of an API
+            # answer only its status and reason word.
+            LOGGER.warning(
+                "tier identity refused request_id=%s reason=%s",
+                request_id,
+                _sanitize_for_logging(str(exc), max_length=TIER_IDENTITY_REFUSAL_LOG_LENGTH),
+                extra=audit(AUDIT_STATUS_BLOCKED, rule=tier_identity.RULE_TIER_IDENTITY),
+            )
+            count(TOOL_STATUS_BLOCKED)
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": "blocked",
+                    "code": "SECURITY_POLICY_BLOCKED",
+                    "rule": tier_identity.RULE_TIER_IDENTITY,
+                    "message": str(exc),
+                },
+            )
             return
         except scoped_sa_pool.PoolRefusal as exc:
             # A refusal, not a fault and not a caller error: the request was
@@ -26079,6 +26241,8 @@ def serve(args: argparse.Namespace) -> None:
     CredentialProxyHandler.executor = executor
     CredentialProxyHandler.exclusions = executor.exclusions
     CredentialProxyHandler.tier_permissions = tier_permissions.TierPermissions.from_env()
+    if tier_identity.enabled():
+        start_tier_identity(executor, CredentialProxyHandler.tier_permissions)
     CredentialProxyHandler.session_slots = SessionSlots(session_slot_limit_from_env())
     CredentialProxyHandler.profile_slots = SessionSlots(
         profile_slot_limit_from_env(executor.class_cap(CLASS_BACKGROUND)),
@@ -26541,6 +26705,35 @@ def configure_logging(stream: TextIO = sys.stdout) -> None:
     if level != requested:
         LOGGER.warning("%s=%r names no log level; logging at %s", LOG_LEVEL_ENV, requested, level)
 
+
+def start_tier_identity(executor: CommandExecutor, tiers: tier_permissions.TierPermissions) -> None:
+    """Turn tier identity on (A2A_TIER_IDENTITY): the minter, and the probe on its own schedule.
+
+    Raises when the agent's namespace isn't rendered, so a broker the operator
+    believes is on tier identity never serves on its own identity instead.
+    """
+    minter = tier_identity.TierMinter(os.environ.get(PLATFORM_NAMESPACE_ENV, "").strip(), tiers.lookup)
+    executor.tier_minter = minter
+
+    def endpoint_for(triple: tuple[str, str, str]) -> tuple[str, tier_identity.Endpoint]:
+        target = ClusterTarget(*triple)
+        executor._refuse_excluded(target)
+        managed = executor._ensure_managed_kubeconfig(target)
+        return target.context_name, tier_identity.endpoint_from_kubeconfig(managed.read_text(encoding="utf-8"))
+
+    host = executor._ambient_target()
+    prober = tier_identity.Prober(
+        minter,
+        tiers,
+        tier_identity.clusters_from_env((host.project, host.location, host.cluster) if host is not None else None),
+        endpoint_for,
+    )
+    CredentialProxyHandler.tier_probe = prober
+    prober.start()
+    LOGGER.info(
+        "tier identity on: kubectl runs as the caller's tier ServiceAccount, minted per cluster; probe at %s",
+        tier_identity.PROBE_PATH,
+    )
 
 def main(stream: TextIO = sys.stdout) -> int:
     """Serve, and log a refusal to start as one record.

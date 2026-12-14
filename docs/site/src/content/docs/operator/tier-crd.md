@@ -61,6 +61,10 @@ Discovery requests (`/api`, `/apis`, `/version`, `/openapi`) aren't resource req
 
 The credential broker only sees a `kubectl` command line, not the requests it makes, so it can't check them. It doesn't run `kubectl` at all for a task whose tier has permissions, and the refusal says to turn on the kube-proxy route (the operator's `A2A_PROFILE_KUBE_PROXY`). `gcloud` is unaffected: a tier's rules are Kubernetes rules. Both refuse under the rule `caller.tier-permissions`.
 
+**Tier identity (in development, not yet settable).** With `A2A_TIER_IDENTITY=true` on the broker, which no release renders yet, the broker stops refusing those tasks and runs their `kubectl` as the tier itself. On the target cluster it checks that the ClusterRole `kubeagents-tier.<namespace>.<tier>` carries the hash from `tier-permissions.json`. It also checks that the ClusterRoleBinding of the same name binds it to the ServiceAccount of the same name in `kube-agents-system`, and to nothing else. Then it mints a 10-minute token for that ServiceAccount, and the cluster's API server enforces the tier's rules. Tasks at one tier share the token until it's near expiry.
+
+Anything missing or different refuses the command, naming the cluster and the tier, under the rule `caller.tier-identity`: a tier without permissions, a missing or changed object, or a refused read or mint. The broker never falls back to its own identity. It also probes each cluster and tier on its own schedule, and serves the last results at `/tier-identity` on its metrics and health listeners.
+
 A tier's rules don't cover Cloud Logging. A task can still read container logs there (`gcloud logging read`), within what the install's Cloud Logging access already allows.
 
 **When a change takes effect.** The kubelet updates a mounted ConfigMap within a minute or two, and both readers check the file every second. When a tier's rules change, kube-proxy closes the watches and log follows that tier's tasks have open, so nothing opened under the old rules keeps streaming. The task's `kubectl` opens them again under the new rules.
