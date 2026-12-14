@@ -290,54 +290,82 @@ class ProfileTierIdentityRouteTest(profile.ProfileRouteHarness):
 
 
 class ProbeListenerTest(unittest.TestCase):
-    """GET tier_identity.PROBE_PATH: the last results, read-only; 404 with the switch off."""
+    """GET tier_identity.PROBE_PATH: the last results, read-only; 404 with the switch off.
+
+    The full report names the clusters in scope, so the metrics listener serves
+    it only to the control credential; the health listener says only whether
+    the probe is ready.
+    """
+
+    REPORT = {
+        "ranAt": 7,
+        "ready": False,
+        "results": [{"cluster": "gke_p_l_c", "tier": "read", "ok": False, "reason": "r"}],
+    }
 
     def setUp(self):
         self.addCleanup(setattr, CredentialProxyHandler, "tier_probe", CredentialProxyHandler.tier_probe)
+        self.addCleanup(setattr, CredentialProxyHandler, "lifecycle", CredentialProxyHandler.lifecycle)
+        temp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, temp, True)
+        control = Path(temp) / "control"
+        control.write_text("control-secret", encoding="utf-8")
+        CredentialProxyHandler.lifecycle = credential_proxy.BrokerLifecycle(control_file=control)
 
-    def get(self, handler_class):
-        server = credential_proxy.start_metrics_listener("127.0.0.1", 0) if handler_class == "metrics" else (
-            credential_proxy.start_health_listener("127.0.0.1", 0)
-        )
-        self.addCleanup(server.shutdown)
-        self.addCleanup(server.server_close)
+    def get(self, listener, token=None):
         import urllib.error
         import urllib.request
 
-        url = f"http://127.0.0.1:{server.server_address[1]}{tier_identity.PROBE_PATH}"
+        start = credential_proxy.start_metrics_listener if listener == "metrics" else credential_proxy.start_health_listener
+        server = start("127.0.0.1", 0)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        request = urllib.request.Request(f"http://127.0.0.1:{server.server_address[1]}{tier_identity.PROBE_PATH}")
+        if token is not None:
+            request.add_header("Authorization", f"Bearer {token}")
         try:
-            with urllib.request.urlopen(url, timeout=5) as response:
+            with urllib.request.urlopen(request, timeout=5) as response:
                 return response.status, json.loads(response.read())
         except urllib.error.HTTPError as exc:
             return exc.code, None
 
-    def test_off_is_not_found(self):
-        CredentialProxyHandler.tier_probe = None
-        for listener in ("metrics", "health"):
-            with self.subTest(listener):
-                self.assertEqual(404, self.get(listener)[0])
+    def probe(self):
+        report = self.REPORT
 
-    def test_on_serves_the_report_and_starts_nothing(self):
         class Probe:
             rounds = 0
 
             def report(self):
-                return {"ready": False, "results": [{"cluster": "c", "tier": "read", "ok": False, "reason": "r"}]}
+                return report
 
             def run_round(self):
                 Probe.rounds += 1
 
         CredentialProxyHandler.tier_probe = Probe()
+        return Probe
+
+    def test_off_is_not_found(self):
+        CredentialProxyHandler.tier_probe = None
         for listener in ("metrics", "health"):
             with self.subTest(listener):
-                status, body = self.get(listener)
-                self.assertEqual(200, status)
-                self.assertEqual("r", body["results"][0]["reason"])
-        self.assertEqual(0, Probe.rounds)
+                self.assertEqual(404, self.get(listener, "control-secret")[0])
 
+    def test_the_full_report_needs_the_control_credential(self):
+        probe = self.probe()
+        self.assertEqual((200, self.REPORT), self.get("metrics", "control-secret"))
+        self.assertEqual(401, self.get("metrics", "wrong")[0])
+        self.assertEqual(401, self.get("metrics")[0])
+        self.assertEqual(0, probe.rounds, "serving the report starts no round")
 
-if __name__ == "__main__":
-    unittest.main()
+    def test_no_control_file_serves_no_report(self):
+        self.probe()
+        CredentialProxyHandler.lifecycle = None
+        self.assertEqual(404, self.get("metrics", "control-secret")[0])
+
+    def test_the_health_listener_says_only_whether_it_is_ready(self):
+        probe = self.probe()
+        self.assertEqual((200, {"ready": False, "ranAt": 7}), self.get("health"))
+        self.assertEqual(0, probe.rounds)
 
 
 class StartTierIdentityTest(unittest.TestCase):

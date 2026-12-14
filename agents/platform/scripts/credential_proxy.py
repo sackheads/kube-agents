@@ -20140,18 +20140,27 @@ class MetricsHandler(BaseHTTPRequestHandler):
             return None
         return lifecycle
 
-    def _tier_probe_report(self) -> bool:
+    def _tier_probe_report(self, *, detail: bool = True) -> bool:
         """Answer GET tier_identity.PROBE_PATH, read-only: True when this was that path.
 
         The last results only; nothing here starts a probe or a mint. 404 with
-        tier identity off.
+        tier identity off. The full report names the clusters in scope, so on
+        the metrics listener it is behind the control credential, as
+        /control/status is (_control_authorized). The health listener, which
+        has no credential, answers only whether the probe is ready and when it
+        last ran.
         """
         if self.path != tier_identity.PROBE_PATH:
             return False
         probe = CredentialProxyHandler.tier_probe
         if probe is None:
             self.send_error(HTTPStatus.NOT_FOUND)
-        else:
+            return True
+        if not detail:
+            report = probe.report()
+            self._write_json(HTTPStatus.OK, {"ready": report["ready"], "ranAt": report["ranAt"]})
+            return True
+        if self._control_authorized() is not None:
             self._write_json(HTTPStatus.OK, probe.report())
         return True
 
@@ -20279,7 +20288,7 @@ class HealthHandler(MetricsHandler):
     server_version = HEALTH_SERVER_HEADER
 
     def do_GET(self) -> None:  # noqa: N802
-        if self._tier_probe_report():
+        if self._tier_probe_report(detail=False):
             return
         if self.path != HEALTHZ_PATH:
             self.send_error(HTTPStatus.NOT_FOUND)
