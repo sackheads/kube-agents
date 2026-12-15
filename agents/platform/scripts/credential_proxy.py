@@ -26258,8 +26258,7 @@ def serve(args: argparse.Namespace) -> None:
     CredentialProxyHandler.executor = executor
     CredentialProxyHandler.exclusions = executor.exclusions
     CredentialProxyHandler.tier_permissions = tier_permissions.TierPermissions.from_env()
-    if tier_identity.enabled():
-        start_tier_identity(executor, CredentialProxyHandler.tier_permissions)
+    start_tier_identity(executor, CredentialProxyHandler.tier_permissions, switch_on=tier_identity.enabled())
     CredentialProxyHandler.session_slots = SessionSlots(session_slot_limit_from_env())
     CredentialProxyHandler.profile_slots = SessionSlots(
         profile_slot_limit_from_env(executor.class_cap(CLASS_BACKGROUND)),
@@ -26723,14 +26722,32 @@ def configure_logging(stream: TextIO = sys.stdout) -> None:
         LOGGER.warning("%s=%r names no log level; logging at %s", LOG_LEVEL_ENV, requested, level)
 
 
-def start_tier_identity(executor: CommandExecutor, tiers: tier_permissions.TierPermissions) -> None:
-    """Turn tier identity on (A2A_TIER_IDENTITY): the minter, and the probe on its own schedule.
+def start_tier_identity(
+    executor: CommandExecutor, tiers: tier_permissions.TierPermissions, *, switch_on: bool
+) -> None:
+    """Tier identity's minter and its readiness probe.
 
-    Raises when the agent's namespace isn't rendered, so a broker the operator
-    believes is on tier identity never serves on its own identity instead.
+    The probe runs whenever the broker has a tier permissions file, with the
+    switch on or off: the operator turns the switch on only once the probe
+    passes. The minter serves commands only with the switch on
+    (A2A_TIER_IDENTITY).
+
+    With the switch on, raises when the agent's namespace isn't rendered, so a
+    broker the operator believes is on tier identity never serves on its own
+    identity instead. With it off, a broker without one runs no probe and
+    starts as before.
     """
-    minter = tier_identity.TierMinter(os.environ.get(PLATFORM_NAMESPACE_ENV, "").strip(), tiers.lookup)
-    executor.tier_minter = minter
+    if not switch_on and not tiers.configured:
+        return
+    try:
+        minter = tier_identity.TierMinter(os.environ.get(PLATFORM_NAMESPACE_ENV, "").strip(), tiers.lookup)
+    except ValueError as exc:
+        if switch_on:
+            raise
+        LOGGER.warning("tier identity probe not started: %s", exc)
+        return
+    if switch_on:
+        executor.tier_minter = minter
 
     def endpoint_for(triple: tuple[str, str, str]) -> tuple[str, tier_identity.Endpoint]:
         target = ClusterTarget(*triple)
@@ -26754,11 +26771,14 @@ def start_tier_identity(executor: CommandExecutor, tiers: tier_permissions.TierP
             kept.append(triple)
         return kept, note
 
-    prober = tier_identity.Prober(minter, tiers, clusters, endpoint_for)
+    prober = tier_identity.Prober(
+        minter, tiers, clusters, endpoint_for, unique_id=tier_identity.google_unique_id, switch_on=switch_on
+    )
     CredentialProxyHandler.tier_probe = prober
     prober.start()
     LOGGER.info(
-        "tier identity on: kubectl runs as the caller's tier ServiceAccount, minted per cluster; probe at %s",
+        "tier identity %s; probe at %s",
+        "on: kubectl runs as the caller's tier ServiceAccount, minted per cluster" if switch_on else "off",
         tier_identity.PROBE_PATH,
     )
 

@@ -507,6 +507,39 @@ class ProberTest(unittest.TestCase):
         self.assertNotIn(TOKEN, json.dumps(report))
         self.assertNotIn("gsa-token", json.dumps(report))
 
+    def test_the_report_names_each_cluster_and_the_brokers_unique_id(self):
+        prober = self.prober(unique_id=lambda: "112233445566778899", switch_on=False)
+        prober.run_round()
+        report = prober.report()
+        self.assertFalse(report["tierIdentity"])
+        self.assertEqual("112233445566778899", report["brokerServiceAccountUniqueId"])
+        self.assertNotIn("brokerServiceAccountUniqueIdError", report)
+        row = report["results"][0]
+        self.assertEqual(
+            {"cluster": "gke_proj-a_us-east4_c0", "project": "proj-a", "location": "us-east4", "name": "c0",
+             "tier": "read", "ok": True, "mint": {"ok": True}, "read": {"ok": True}},
+            row,
+        )
+
+    def test_an_unreadable_unique_id_is_reported_and_read_again(self):
+        answers = [RuntimeError("metadata"), "112233445566778899"]
+
+        def unique_id():
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        prober = self.prober(unique_id=unique_id)
+        prober.run_round()
+        report = prober.report()
+        self.assertEqual("", report["brokerServiceAccountUniqueId"])
+        self.assertIn("RuntimeError", report["brokerServiceAccountUniqueIdError"])
+        prober.run_round()
+        self.assertEqual("112233445566778899", prober.report()["brokerServiceAccountUniqueId"])
+        prober.run_round()  # read once, kept
+        self.assertEqual([], answers)
+
     def test_the_probe_never_uses_or_fills_the_command_cache(self):
         self.prober().run_round()
         self.cluster.calls.clear()
@@ -530,7 +563,14 @@ class ProberTest(unittest.TestCase):
                 prober.run_round()
                 report = prober.report()
                 self.assertFalse(report["ready"])
-                self.assertIn(expect, report["results"][0]["reason"])
+                row = report["results"][0]
+                step = "read" if path == REVIEW_PATH else "mint"
+                self.assertIn(expect, row[step]["reason"])
+                self.assertFalse(row["ok"])
+                if step == "mint":
+                    self.assertFalse(row["read"]["ok"], "no read runs after a failed mint")
+                else:
+                    self.assertTrue(row["mint"]["ok"])
                 self.assertEqual("read", report["results"][0]["tier"])
 
     def test_a_round_probes_at_most_per_round_clusters_and_the_next_carries_on(self):
@@ -557,7 +597,7 @@ class ProberTest(unittest.TestCase):
         os.utime(self.tiers._path, (2, 2))
         self.triples = self.triples[:1]
         prober.run_round()
-        reasons = {r["tier"]: r.get("reason", "") for r in prober.report()["results"]}
+        reasons = {r["tier"]: r["mint"].get("reason", "") for r in prober.report()["results"]}
         self.assertIn("ran out of time", reasons["sre"])
 
     def test_clusters_that_left_the_scope_leave_the_report(self):
@@ -587,6 +627,32 @@ class ProberTest(unittest.TestCase):
         self.assertTrue(prober.due())
         self.triples.append(("proj-a", "us-east4", "c9"))
         self.assertTrue(prober.due())
+
+    def test_google_unique_id_reads_the_id_tokens_sub(self):
+        import sys
+        import types
+        from unittest import mock
+
+        def fetch(request, audience):
+            return jwt({"sub": self.sub, "aud": audience})
+
+        id_token = types.SimpleNamespace(fetch_id_token=fetch)
+        requests = types.SimpleNamespace(Request=lambda: None)
+        modules = {
+            "google": types.ModuleType("google"),
+            "google.oauth2": types.SimpleNamespace(id_token=id_token),
+            "google.oauth2.id_token": id_token,
+            "google.auth": types.SimpleNamespace(transport=types.SimpleNamespace(requests=requests)),
+            "google.auth.transport": types.SimpleNamespace(requests=requests),
+            "google.auth.transport.requests": requests,
+        }
+        with mock.patch.dict(sys.modules, modules):
+            self.sub = "112233445566778899"
+            self.assertEqual("112233445566778899", tier_identity.google_unique_id())
+            for bad in ("svc@x.iam.gserviceaccount.com", "12", ""):
+                self.sub = bad
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    tier_identity.google_unique_id()
 
     def test_clusters_from_env(self):
         host = ("proj-h", "us-east4", "host")

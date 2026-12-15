@@ -152,6 +152,11 @@ class TierPermissions:
         self._unreadable = False
         self._last_failure = ""
 
+    @property
+    def configured(self) -> bool:
+        """Whether the broker was given a tier permissions file path at all."""
+        return bool(self._path)
+
     @classmethod
     def from_env(cls, environ: dict[str, str] | os._Environ[str] = os.environ) -> TierPermissions:
         return cls(environ.get(TIER_PERMISSIONS_FILE_ENV, ""))

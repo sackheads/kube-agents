@@ -405,7 +405,7 @@ class StartTierIdentityTest(unittest.TestCase):
         from unittest import mock
 
         with mock.patch.dict(os.environ, {credential_proxy.PLATFORM_NAMESPACE_ENV: ""}), self.assertRaises(ValueError):
-            credential_proxy.start_tier_identity(self.executor, self.tiers)
+            credential_proxy.start_tier_identity(self.executor, self.tiers, switch_on=True)
         self.assertIsNone(self.executor.tier_minter)
 
     def test_a_namespace_arms_the_minter_and_starts_the_probe(self):
@@ -413,10 +413,48 @@ class StartTierIdentityTest(unittest.TestCase):
 
         with mock.patch.dict(os.environ, {credential_proxy.PLATFORM_NAMESPACE_ENV: "kubeagents-system"}), \
                 mock.patch.object(tier_identity.Prober, "start") as start:
-            credential_proxy.start_tier_identity(self.executor, self.tiers)
+            credential_proxy.start_tier_identity(self.executor, self.tiers, switch_on=True)
         self.assertEqual("kubeagents-system", self.executor.tier_minter.agent_namespace)
         self.assertIsInstance(CredentialProxyHandler.tier_probe, tier_identity.Prober)
         start.assert_called_once()
+
+
+class ProbeWithTheSwitchOffTest(StartTierIdentityTest):
+    """The probe runs with the switch off whenever there's a tier file, so the operator can
+    wait for it to pass before turning the switch on; commands stay on the broker's identity."""
+
+    def test_a_tier_file_starts_the_probe_and_arms_no_minter(self):
+        from unittest import mock
+
+        tiers = tier_permissions.TierPermissions("/nonexistent/tier-permissions.json")
+        with mock.patch.dict(os.environ, {credential_proxy.PLATFORM_NAMESPACE_ENV: "kubeagents-system"}), \
+                mock.patch.object(tier_identity.Prober, "start") as start:
+            credential_proxy.start_tier_identity(self.executor, tiers, switch_on=False)
+        self.assertIsNone(self.executor.tier_minter)
+        self.assertIsInstance(CredentialProxyHandler.tier_probe, tier_identity.Prober)
+        self.assertFalse(CredentialProxyHandler.tier_probe.report()["tierIdentity"])
+        start.assert_called_once()
+
+    def test_no_tier_file_starts_nothing(self):
+        from unittest import mock
+
+        CredentialProxyHandler.tier_probe = None
+        with mock.patch.object(tier_identity.Prober, "start") as start:
+            credential_proxy.start_tier_identity(self.executor, self.tiers, switch_on=False)
+        self.assertIsNone(self.executor.tier_minter)
+        self.assertIsNone(CredentialProxyHandler.tier_probe)
+        start.assert_not_called()
+
+    def test_no_namespace_with_the_switch_off_starts_as_before(self):
+        from unittest import mock
+
+        CredentialProxyHandler.tier_probe = None
+        tiers = tier_permissions.TierPermissions("/nonexistent/tier-permissions.json")
+        with mock.patch.dict(os.environ, {credential_proxy.PLATFORM_NAMESPACE_ENV: ""}), \
+                mock.patch.object(tier_identity.Prober, "start") as start:
+            credential_proxy.start_tier_identity(self.executor, tiers, switch_on=False)
+        self.assertIsNone(CredentialProxyHandler.tier_probe)
+        start.assert_not_called()
 
 
 class ProbeSkipsExcludedClustersTest(StartTierIdentityTest):
@@ -437,7 +475,7 @@ class ProbeSkipsExcludedClustersTest(StartTierIdentityTest):
         self.executor._ambient_target = lambda: credential_proxy.ClusterTarget("proj-h", "us-east4", "host")
         with mock.patch.dict(os.environ, {credential_proxy.PLATFORM_NAMESPACE_ENV: "kubeagents-system"}), \
                 mock.patch.object(tier_identity.Prober, "start"):
-            credential_proxy.start_tier_identity(self.executor, self.tiers)
+            credential_proxy.start_tier_identity(self.executor, self.tiers, switch_on=True)
         self.assertEqual(([], ""), CredentialProxyHandler.tier_probe._clusters())
         excluded.clear()
         self.assertEqual(([("proj-h", "us-east4", "host")], ""), CredentialProxyHandler.tier_probe._clusters())

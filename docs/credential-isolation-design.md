@@ -248,7 +248,7 @@ credential runtime listens on a Unix socket mounted only in its own Pod, so no
 caller can bypass Envoy by reaching the runtime directly. The runtime opens up
 to two TCP listeners of its own. The health-only one, closed unless
 `CREDENTIAL_PROXY_HEALTH_PORT` names a port, answers
-`GET /healthz` and nothing else (with `A2A_TIER_IDENTITY=true`, also
+`GET /healthz` and nothing else (with a tier permissions file, also
 `GET /tier-identity`, which answers only whether the tier probe passed and
 when it last ran; `404` otherwise), unauthenticated like `/healthz` on 8765,
 returning the same active/standby/draining status as that route (`200 {"status":"ok"}` while active or holding endpoints during active-standby handoff before `SIGTERM`, `503 {"status":"standby"}` in warm standby, `503 {"status":"draining"}` on exec drain or shutdown) under the same sixteen-connection cap and
@@ -259,7 +259,7 @@ through Envoy's health listener on 8768 instead (below), and the broker's
 NetworkPolicy opens the port to no pod, so only a kubelet probe reaches it. The second listener on port 8766 (`CREDENTIAL_PROXY_METRICS_PORT`,
 set by the operator) serves Prometheus series whose label values are
 static enums and closed vocabularies on `/metrics` (unauthenticated) plus, under
-`sizingProfile: auto` in-cluster, bearer-authenticated active-standby handoff endpoints (`/control/status`, `/control/activate`, `/control/drain`, authenticated against `CREDENTIAL_PROXY_CONTROL_FILE`; `404` otherwise) and, with `A2A_TIER_IDENTITY=true`, `GET /tier-identity` behind the same bearer (the tier probe's last per-cluster results: cluster and tier names and a short reason, never a token or an API response body; `tier_identity.Prober`), holds no workload route or upstream credential,
+`sizingProfile: auto` in-cluster, bearer-authenticated active-standby handoff endpoints (`/control/status`, `/control/activate`, `/control/drain`, authenticated against `CREDENTIAL_PROXY_CONTROL_FILE`; `404` otherwise) and, whenever the broker has a tier permissions file, `GET /tier-identity` behind the same bearer, which works with `CREDENTIAL_PROXY_CONTROL_FILE` set and no standby (the tier probe's last per-cluster results: cluster and tier names and a short reason, never a token or an API response body; `tier_identity.Prober`), holds no workload route or upstream credential,
 answers at most sixteen connections at a time and cuts each off ten seconds
 after it opened whatever the peer sends (the credentialed handler shares the
 process, so a peer that reaches the port cannot spend its threads), and is

@@ -573,11 +573,49 @@ def review_for(rules: Iterable[dict]) -> dict | None:
 
 
 @dataclass(frozen=True)
-class ProbeResult:
-    cluster: str
-    tier: str
+class Step:
+    """One step of a cluster and tier's probe: ok, or why not."""
+
     ok: bool
     reason: str = ""
+
+    def as_dict(self) -> dict:
+        return {"ok": self.ok, **({"reason": self.reason} if self.reason else {})}
+
+
+NOT_RUN = Step(False, "not run: the mint failed")
+
+
+@dataclass(frozen=True)
+class ProbeResult:
+    """A cluster and tier's probe: the mint (the tier file, the hash check and
+    the TokenRequest) and the read (an access review as the minted token)."""
+
+    triple: tuple[str, str, str]
+    tier: str
+    mint: Step
+    read: Step
+
+    @property
+    def cluster(self) -> str:
+        return "gke_{}_{}_{}".format(*self.triple)
+
+    @property
+    def ok(self) -> bool:
+        return self.mint.ok and self.read.ok
+
+    def as_dict(self) -> dict:
+        project, location, name = self.triple
+        return {
+            "cluster": self.cluster,
+            "project": project,
+            "location": location,
+            "name": name,
+            "tier": self.tier,
+            "ok": self.ok,
+            "mint": self.mint.as_dict(),
+            "read": self.read.as_dict(),
+        }
 
 
 class Prober:
@@ -585,7 +623,11 @@ class Prober:
 
     ``endpoint_for`` resolves a cluster triple to its context name and API
     server (the broker's managed kubeconfig); ``clusters`` lists the triples to
-    probe. Nothing a request sends reaches either.
+    probe. Nothing a request sends reaches either. ``unique_id`` answers the
+    broker's Google service account's numeric unique ID, for the report.
+
+    The probe runs whether or not tier identity is on: the operator turns the
+    switch on only once the probe passes.
     """
 
     def __init__(
@@ -598,6 +640,8 @@ class Prober:
         clock: Callable[[], float] = time.time,
         per_round: int = PROBE_CLUSTERS_PER_ROUND,
         cluster_seconds: float = PROBE_CLUSTER_SECONDS,
+        unique_id: Callable[[], str] | None = None,
+        switch_on: bool = False,
     ) -> None:
         self._minter = minter
         self._tiers = tiers
@@ -607,6 +651,8 @@ class Prober:
         self._clock = clock
         self._per_round = per_round
         self._cluster_seconds = cluster_seconds
+        self._unique_id = unique_id
+        self._switch_on = switch_on
         self._lock = threading.Lock()
         self._results: dict[tuple[str, str], ProbeResult] = {}
         self._cursor = 0
@@ -614,48 +660,55 @@ class Prober:
         self._last_round = 0.0
         self._ran_at = 0.0
         self._scope_note = ""
+        self._id_answer: tuple[str, str] | None = None  # (unique ID, error), once one is read
 
-    def _probe_one(self, cluster: str, tier: str, endpoint: Endpoint, deadline: float) -> ProbeResult:
+    def _probe_one(self, triple: tuple[str, str, str], cluster: str, tier: str, endpoint: Endpoint, deadline: float) -> ProbeResult:
+        def failed(reason: str) -> ProbeResult:
+            return ProbeResult(triple, tier, Step(False, reason), NOT_RUN)
+
         if self._clock() > deadline:
-            return ProbeResult(cluster, tier, False, "the cluster's probe ran out of time")
+            return failed("the cluster's probe ran out of time")
         found = self._tiers.lookup(tier)
         if found.entry is None:
-            return ProbeResult(cluster, tier, False, found.reason)
+            return failed(found.reason)
         try:
             bearer = self._minter._bearer(cluster, tier)
             self._minter.check(cluster, tier, endpoint, found.entry.hash, bearer)
             minted = self._minter.mint(cluster, tier, endpoint, bearer)
         except Refusal as exc:
-            return ProbeResult(cluster, tier, False, str(exc)[:400])
+            return failed(str(exc)[:400])
         log_mint("probe minted", cluster, tier, found.entry.hash, minted.token, "")
-        review = review_for(found.entry.rules)
+        return ProbeResult(triple, tier, Step(True), self._read(tier, found.entry, endpoint, minted.token))
+
+    def _read(self, tier: str, entry: tier_permissions.TierEntry, endpoint: Endpoint, token: str) -> Step:
+        review = review_for(entry.rules)
         if review is None:
-            return ProbeResult(cluster, tier, False, "the tier grants no read the probe can check")
+            return Step(False, "the tier grants no read the probe can check")
         try:
             status, raw = self._transport(
                 "POST",
                 endpoint.server + "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews",
                 endpoint.ca_pem,
-                minted.token,
+                token,
                 review,
                 self._minter._timeout,
             )
         except (OSError, ssl.SSLError, ValueError) as exc:
-            return ProbeResult(cluster, tier, False, f"the access review couldn't reach the API server ({type(exc).__name__})")
+            return Step(False, f"the access review couldn't reach the API server ({type(exc).__name__})")
         if status not in (200, 201):
-            return ProbeResult(cluster, tier, False, f"the access review as the tier answered {_reason(status, raw)}")
+            return Step(False, f"the access review as the tier answered {_reason(status, raw)}")
         try:
             allowed = json.loads(raw).get("status", {}).get("allowed") is True
         except (ValueError, AttributeError):
             allowed = False
         if not allowed:
             attrs = review["spec"]["resourceAttributes"]
-            return ProbeResult(
-                cluster, tier, False,
+            return Step(
+                False,
                 f"the minted token may not {attrs['verb']} {attrs['resource']}, which the tier grants; "
                 "the tier's ClusterRoleBinding isn't in force",
             )
-        return ProbeResult(cluster, tier, True)
+        return Step(True)
 
     def run_round(self) -> None:
         """Probe up to ``per_round`` clusters, carrying on from the last round."""
@@ -674,12 +727,12 @@ class Prober:
             try:
                 cluster, endpoint = self._endpoint_for(triple)
             except Exception as exc:  # noqa: BLE001 -- a cluster that can't be resolved is a failed probe
-                name = "gke_{}_{}_{}".format(*triple)
                 for tier in tiers:
-                    fresh[(name, tier)] = ProbeResult(name, tier, False, f"no endpoint ({type(exc).__name__})")
+                    result = ProbeResult(triple, tier, Step(False, f"no endpoint ({type(exc).__name__})"), NOT_RUN)
+                    fresh[(result.cluster, tier)] = result
                 continue
             for tier in tiers:
-                fresh[(cluster, tier)] = self._probe_one(cluster, tier, endpoint, deadline)
+                fresh[(cluster, tier)] = self._probe_one(triple, cluster, tier, endpoint, deadline)
         names = {"gke_{}_{}_{}".format(*t) for t in triples}
         with self._lock:
             kept = {k: v for k, v in self._results.items() if k[0] in names and k[1] in tiers}
@@ -688,6 +741,18 @@ class Prober:
             self._cursor = start + len(chosen)
             self._scope_note = note
             self._ran_at = self._clock()
+        self._read_unique_id()
+
+    def _read_unique_id(self) -> None:
+        """Read the broker's unique ID until one read succeeds; it changes only if the account is recreated."""
+        if self._unique_id is None or (self._id_answer is not None and self._id_answer[0]):
+            return
+        try:
+            answer = (self._unique_id(), "")
+        except Exception as exc:  # noqa: BLE001 -- the report says why, the probe goes on
+            answer = ("", f"couldn't read it ({type(exc).__name__})")
+        with self._lock:
+            self._id_answer = answer
 
     def due(self) -> bool:
         """Whether a round is due: the interval passed, or the tiers or clusters changed."""
@@ -700,16 +765,23 @@ class Prober:
         return False
 
     def report(self) -> dict:
-        """The last results: per cluster and tier, ok or the reason. No token, no API body."""
+        """The last results, per cluster and tier. No token, no API body.
+
+        ``ready`` is true only when the last round listed clusters, every
+        result passed both steps, and the cluster list read cleanly.
+        ``brokerServiceAccountUniqueId`` is the numeric ID the bundle's minter
+        and reader bindings name, or "" with ``brokerServiceAccountUniqueIdError``.
+        """
         with self._lock:
-            rows = [
-                {"cluster": r.cluster, "tier": r.tier, "ok": r.ok, **({"reason": r.reason} if r.reason else {})}
-                for _, r in sorted(self._results.items())
-            ]
+            rows = [r.as_dict() for _, r in sorted(self._results.items())]
+            unique_id, id_error = self._id_answer or ("", "not read yet")
             return {
                 "ranAt": int(self._ran_at),
+                "tierIdentity": self._switch_on,
                 "ready": bool(rows) and all(r["ok"] for r in rows) and not self._scope_note,
                 **({"note": self._scope_note} if self._scope_note else {}),
+                "brokerServiceAccountUniqueId": unique_id,
+                **({"brokerServiceAccountUniqueIdError": id_error} if not unique_id else {}),
                 "results": rows,
             }
 
@@ -726,6 +798,30 @@ class Prober:
         thread = threading.Thread(target=loop, name="tier-identity-probe", daemon=True)
         thread.start()
         return thread
+
+
+_UNIQUE_ID = re.compile(r"^[0-9]{10,30}$")
+
+
+def google_unique_id(audience: str = "kube-agents-tier-identity") -> str:
+    """The broker's Google service account's numeric unique ID.
+
+    Read from the ``sub`` claim of an ID token the metadata server issues for
+    the broker's own identity (Workload Identity): no IAM call and no IAM
+    grant. The token is read for that one claim and dropped.
+    """
+    from google.auth.transport.requests import Request
+    from google.oauth2 import id_token
+
+    token = id_token.fetch_id_token(Request(), audience)
+    parts = token.split(".")
+    if len(parts) != 3:
+        raise ValueError("the ID token isn't a JWT")
+    claims = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+    sub = claims.get("sub") if isinstance(claims, dict) else None
+    if not isinstance(sub, str) or not _UNIQUE_ID.match(sub):
+        raise ValueError("the ID token's sub isn't a numeric unique ID")
+    return sub
 
 
 def clusters_from_env(
