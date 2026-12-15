@@ -713,6 +713,12 @@ class Prober:
     def run_round(self) -> None:
         """Probe up to ``per_round`` clusters, carrying on from the last round."""
         _, tiers = self._tiers.snapshot()
+        if not tiers:
+            # The file is rendered only while some tier sets permissions: until
+            # then there is nothing to probe, and no cluster is asked anything.
+            with self._lock:
+                self._results, self._scope_note, self._ran_at = {}, "no tier sets permissions", self._clock()
+            return
         triples, note = self._clusters()
         if not triples:
             with self._lock:

@@ -619,6 +619,20 @@ class ProberTest(unittest.TestCase):
         self.assertFalse(report["ready"])
         self.assertEqual(self.note, report["note"])
 
+    def test_no_tier_with_permissions_asks_no_cluster_anything(self):
+        os.remove(self.tiers._path)
+        resolved = []
+        prober = tier_identity.Prober(
+            self.minter, self.tiers, lambda: (list(self.triples), ""),
+            lambda t: resolved.append(t) or ("gke_{}_{}_{}".format(*t), ENDPOINT), transport=self.cluster, clock=self.clock,
+        )
+        prober.run_round()
+        report = prober.report()
+        self.assertFalse(report["ready"])
+        self.assertEqual("no tier sets permissions", report["note"])
+        self.assertEqual([], resolved)
+        self.assertEqual([], self.cluster.calls)
+
     def test_due_on_the_interval_or_a_change(self):
         prober = self.prober()
         self.assertTrue(prober.due())
