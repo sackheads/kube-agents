@@ -479,3 +479,32 @@ class ProbeSkipsExcludedClustersTest(StartTierIdentityTest):
         self.assertEqual(([], ""), CredentialProxyHandler.tier_probe._clusters())
         excluded.clear()
         self.assertEqual(([("proj-h", "us-east4", "host")], ""), CredentialProxyHandler.tier_probe._clusters())
+
+
+class ControlRoutesWithoutStandbyTest(ProbeListenerTest):
+    """A control file mounted for the probe's report opens no handoff route on a broker
+    that isn't in standby mode: /control/* stays 404 with or without the bearer."""
+
+    def control_status(self, token=None):
+        import urllib.error
+        import urllib.request
+
+        server = credential_proxy.start_metrics_listener("127.0.0.1", 0)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        request = urllib.request.Request(f"http://127.0.0.1:{server.server_address[1]}{credential_proxy.CONTROL_STATUS_PATH}")
+        if token is not None:
+            request.add_header("Authorization", f"Bearer {token}")
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                return response.status
+        except urllib.error.HTTPError as exc:
+            return exc.code
+
+    def test_without_standby_the_control_credential_opens_no_handoff_route(self):
+        self.probe()
+        self.assertFalse(CredentialProxyHandler.lifecycle.enabled)
+        self.assertEqual(404, self.control_status("control-secret"))
+        self.assertEqual(404, self.control_status())
+        # The probe's report still answers the bearer.
+        self.assertEqual(200, self.get("metrics", "control-secret")[0])

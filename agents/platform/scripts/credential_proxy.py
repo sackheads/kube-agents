@@ -20123,9 +20123,15 @@ class MetricsHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _control_authorized(self, *, drain_on_reject: bool = False) -> BrokerLifecycle | None:
+    def _control_authorized(self, *, drain_on_reject: bool = False, handoff: bool = True) -> BrokerLifecycle | None:
+        """The lifecycle, when the request carries the control bearer; otherwise answer and None.
+
+        ``handoff`` is a route of the active-standby handoff (/control/*): it answers only on
+        a broker in standby mode, so a control file mounted for another reader (the tier
+        probe's report, ``handoff=False``) opens no handoff route on a broker that isn't.
+        """
         lifecycle = CredentialProxyHandler.lifecycle
-        if lifecycle is None or lifecycle.control_file is None:
+        if lifecycle is None or lifecycle.control_file is None or (handoff and not lifecycle.enabled):
             if drain_on_reject:
                 drain_request_body(self, CONTROL_MAX_REQUEST_BYTES)
             self.send_error(HTTPStatus.NOT_FOUND)
@@ -20168,7 +20174,7 @@ class MetricsHandler(BaseHTTPRequestHandler):
             report = probe.report()
             self._write_json(HTTPStatus.OK, {"ready": report["ready"], "ranAt": report["ranAt"]})
             return True
-        if self._control_authorized() is not None:
+        if self._control_authorized(handoff=False) is not None:
             self._write_json(HTTPStatus.OK, probe.report())
         return True
 
