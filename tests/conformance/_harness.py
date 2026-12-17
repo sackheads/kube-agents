@@ -652,6 +652,12 @@ SOURCES: dict[str, Source] = {
         "a2a/gateway/trigger_ingress.go",
         ("func builtinScheduleRun(",),
     ),
+    # The fleet-audit-project profile's content pin (#6667, P6): a chart
+    # ValidatingAdmissionPolicy, in #9907's shape for the helpers profile.
+    "chart_fleet_audit_project_policy": Source(
+        "charts/kube-agents/templates/fleet-audit-project-admission-policy.yaml",
+        ("name: kube-agents-fleet-audit-project-shape", "validationActions: [\"Deny\"]"),
+    ),
     "a2a_plain_root": Source(
         "a2a/gateway/authority.go",
         ("func (g *Gateway) mintCapability(", "func (a Authority) Attribution("),
