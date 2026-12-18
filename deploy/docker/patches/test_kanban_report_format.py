@@ -307,6 +307,17 @@ class StanzaTest(unittest.TestCase):
         self.assertIn("past two healthy things of one kind, give the count and where they are", flat)
         self.assertIn("That count never covers what is unhealthy or what the card asked you to list: name every one of those.", flat)
 
+    def test_a_question_about_pods_not_running_counts_finished_job_pods(self):
+        """A card that asks which pods are not Running reads, word for word, as asking about a
+        finished Job's pod, which is not Running either. It is not: the finished Job pods are
+        counted, and one is named only when the card names that pod or its Job."""
+        flat = " ".join(REPORT_FORMAT_STANZA.split())
+        self.assertIn(
+            "A card that asks which pods are not Running or not healthy does not ask about a finished "
+            "Job's pods: count them and say where, and name one only when the card names that pod or its Job.",
+            flat,
+        )
+
     def test_the_stanza_itself_is_clean(self):
         """Self-consistency: the instructions must not violate their own rules."""
         self.assertEqual(serious_defects(REPORT_FORMAT_STANZA), ())
